@@ -14,10 +14,10 @@ gets at most one request every MIN_INTERVAL_S (Pacer); the connector passes its 
 records, the same interval across Lambda instances, a daily cap). A parsed page is kept CACHE_S.
 
 Templates: www's boards (jwxe, div.board-view-box), the BoardMode department boards (div.view_top,
-view_file, view_con), the admin_mode=read boards of aicon, chemng and sports (table.board-view), gnuboard
-posts (article#bo_v), and everything else (the agency and ingenium boards, Wix posts) by a generic
-main-content search. The
-body and attachment text are someone else's writing and come wrapped by text.untrusted.
+view_file, view_con), the admin_mode=read boards of aicon, chemng and sports (table.board-view), 화학과's
+superboard (div#sb-view), gnuboard posts (article#bo_v), and everything else (the agency and ingenium boards,
+Wix posts) by a generic main-content search. The body and attachment text are someone else's writing and
+come wrapped by text.untrusted.
 """
 
 from __future__ import annotations
@@ -68,8 +68,8 @@ WWW = "www.kw.ac.kr"
 AICON = "aicon.kw.ac.kr"
 WIX_FILES = "static.wixstatic.com"
 # The kw-campus collectors' boards (kwcampus.deptboards.BOARDS): key -> (name, host, list page, group).
-# Group A posts are ?BoardMode=view&UID=<n>, group B ?admin_mode=read&no=<n>. A kw-campus test keeps
-# this table equal to the collectors' own.
+# Group A posts are ?BoardMode=view&UID=<n>, group B ?admin_mode=read&no=<n>, group C (화학과's superboard)
+# ?viewMode=view&idx=<n>. A kw-campus test keeps this table equal to the collectors' own.
 DEPT_BOARDS: dict[str, tuple[str, str, str, str]] = {
     "ei": ("전자정보공과대학", "ei.kw.ac.kr", "/community/notice.php", "A"),
     "ee": ("전자공학과", "ee.kw.ac.kr", "/HTML/department/undergrad_info.php", "A"),
@@ -91,10 +91,12 @@ DEPT_BOARDS: dict[str, tuple[str, str, str, str]] = {
     "kwlaw": ("금융부동산법무학과", "kwlaw.kw.ac.kr", "/notice/notice.php", "A"),
     "kwgame": ("게임콘텐츠학과", "kwgame.kw.ac.kr", "/notice/notice.php", "A"),
     "kwsports": ("스포츠상담재활학과", "kwsports.kw.ac.kr", "/notice/notice.php", "A"),
+    "kwsee": ("스마트전기전자학과", "kwsee.kw.ac.kr", "/notice/notice.php", "A"),
     "ingenium": ("인제니움학부대학", "ingenium.kw.ac.kr", "/inform/notice.php", "A"),
     "chemng": ("화학공학과", "chemng.kw.ac.kr", "/community/notice.php", "B"),
     "sports": ("스포츠융합과학과", "sports.kw.ac.kr", "/community/notice.php", "B"),
-    "electricjob": ("전기공학과", "electric.kw.ac.kr", "/autonomy_active/employment_field.php", "A"),
+    "chem": ("화학과", "chem.kw.ac.kr", "/board/department", "C"),
+    "electricjob": ("전기공학과 취업", "electric.kw.ac.kr", "/autonomy_active/employment_field.php", "A"),
     "career": ("경력개발팀", "job.kw.ac.kr", "/community/notice.php", "A"),
     "startup": ("창업지원단", "startup.kw.ac.kr", "/communication/notice.php", "A"),
     "kwiie": ("한국어교육센터", "kwiie.kw.ac.kr", "/community/notice.php", "A"),
@@ -126,7 +128,8 @@ _GNU_IMAGE = re.compile(r"/data/(?:editor|file)/[\w./-]+\.(?:jpe?g|png|gif|webp)
 
 DEPARTMENT_OF_HOST = {
     AICON: "인공지능융합대학",
-    **{host: name for name, host, _, _ in DEPT_BOARDS.values()},
+    # a host's first board names it: electric.kw.ac.kr is 전기공학과, not its 취업 board
+    **{host: name for name, host, _, _ in reversed(DEPT_BOARDS.values())},
     **{host: name for name, host in WIX_SITES.values()},
     **{host: name for name, host, _ in GNU_BOARDS.values()},
 }
@@ -296,7 +299,7 @@ def url_for_post_id(post_id: str) -> str:
         return f"https://{AICON}/administration/notice.php?admin_mode=read&no={m.group(1)}"
     if (m := re.fullmatch(r"dept-([a-z]+)-(\d{1,12})", pid)) and m.group(1) in DEPT_BOARDS:
         _, host, path, group = DEPT_BOARDS[m.group(1)]
-        query = f"BoardMode=view&UID={m.group(2)}" if group == "A" else f"admin_mode=read&no={m.group(2)}"
+        query = {"A": "BoardMode=view&UID=", "B": "admin_mode=read&no=", "C": "viewMode=view&idx="}[group] + m.group(2)
         return f"https://{host}{path}?{query}"
     if (m := re.fullmatch(r"([a-z]+)-(\d{1,12})", pid)) and m.group(1) in GNU_BOARDS:
         _, host, table = GNU_BOARDS[m.group(1)]
@@ -562,6 +565,17 @@ def _board_view_table(raw: str, root: _Node) -> _Parsed | None:
 _GNU_DATE = re.compile(r"(?<!\d)(\d{2}|\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
 
 
+def _superboard(raw: str, root: _Node) -> _Parsed | None:
+    """화학과's superboard: div#sb-view with h5.sbj (title), ul.info ("작성일 2024/02/12 22:13"), div.memoWrap
+    (body) and ul.file."""
+    view = _find(root, "div", pred=lambda n: n.attrs.get("id") == "sb-view")
+    body = _find(view, "div", "memoWrap")
+    if view is None or body is None:
+        return None
+    return _Parsed(_line(raw, _find(view, cls="sbj")), body, _find(view, "ul", "file"),
+                   date=_date(_line(raw, _find(view, "ul", "info"), limit=500)))
+
+
 def _gnuboard(raw: str, root: _Node) -> _Parsed | None:
     """gnuboard 5 posts: article#bo_v with the title in its header (span.bo_v_tit in the basic skin), the
     date in strong.if_date ("26-08-28 14:06"), images attached to the post in #bo_v_img, the body in #bo_v_con.
@@ -735,8 +749,8 @@ def parse_page(html: str, url: str) -> _Page:
     tree.feed(html)
     tree.close()
     raw, root = tree.raw, tree.root
-    parsed = (_jwxe(raw, root) or _boardmode(raw, root) or _board_view_table(raw, root) or _gnuboard(raw, root)
-              or _generic(raw, root))
+    parsed = (_jwxe(raw, root) or _boardmode(raw, root) or _board_view_table(raw, root) or _superboard(raw, root)
+              or _gnuboard(raw, root) or _generic(raw, root))
     files, images = _links(raw, url, parsed)
     title = " ".join(clean(parsed.title).split())[:TITLE_CHARS]
     return _Page(url=url, title=title or "(제목 없음)", date=parsed.date,

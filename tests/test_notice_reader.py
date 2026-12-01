@@ -126,6 +126,7 @@ def payload(answer: notices.Answer) -> dict:
 @pytest.mark.parametrize("url", [
     WWW_URL, SNME_URL, AICON_URL, CHSS_URL, INGENIUM_URL, WIX_URL, "https://www.kwmedia.info/post/x",
     "https://kwlife.kw.ac.kr/notice/notice.php?BoardMode=view&UID=1", "https://chemng.kw.ac.kr/community/notice.php?admin_mode=read&no=78",
+    "https://kwsee.kw.ac.kr/notice/notice.php?BoardMode=view&UID=1897", "https://chem.kw.ac.kr/board/department?viewMode=view&idx=18",
 ])
 def test_collector_hosts_are_allowed(url):
     assert notices.check_url(url) == url
@@ -158,6 +159,9 @@ def test_wix_file_host_only_for_images_and_files():
     ("aicon-3525", "https://aicon.kw.ac.kr/administration/notice.php?admin_mode=read&no=3525"),
     ("dept-electric-900", "https://electric.kw.ac.kr/community/s_notice.php?BoardMode=view&UID=900"),
     ("dept-chemng-78", "https://chemng.kw.ac.kr/community/notice.php?admin_mode=read&no=78"),
+    ("dept-chem-18", "https://chem.kw.ac.kr/board/department?viewMode=view&idx=18"),
+    ("dept-kwsee-1897", "https://kwsee.kw.ac.kr/notice/notice.php?BoardMode=view&UID=1897"),
+    ("dept-electricjob-901", "https://electric.kw.ac.kr/autonomy_active/employment_field.php?BoardMode=view&UID=901"),
 ])
 def test_post_ids_become_urls(post_id, url):
     assert notices.url_for_post_id(post_id) == url
@@ -203,6 +207,35 @@ async def test_boardmode_department_notice():
                                     "url": "https://snme.kw.ac.kr/LIB/PHP_FUNC/Download.php?param=abc123"}]
     assert "신청 기간: 2026.10.28 ~ 2026.11.04" in data["body"] and "이전 글" not in data["body"]
     assert [i["url"] for i in data["images"]] == ["https://www.kw.ac.kr/KWData/webeditor/2026/table.jpg"]
+
+
+CHEM_URL = "https://chem.kw.ac.kr/board/department?viewMode=view&idx=18"
+# 화학과's superboard view, cut down from chem.kw.ac.kr on 2026-12-01 (attachment names made up)
+CHEM_PAGE = """<html><head><meta charset="utf-8"><title>KWANGWOON UNIVERSITY - 학부 공지사항 - 멘토링 안내</title></head>
+<body><div id="content"><div class="sub-tit"><h3>학부 공지사항</h3></div><div id="sb-wrap"><div id="sb-view">
+<div class="titWrap"><h5 class="sbj">외국계기업과 함께하는 글로벌 멘토링 참여자 모집 안내 </h5>
+<ul class="info"><li><em>작성일</em>2024/02/12 22:13</li><li><em>조회</em> 4,181</li></ul></div>
+<div class="memoWrap nostyle"><p>참여를 원하는 학생은 기간 안에 신청하세요.</p>
+<p><img alt="모집 포스터" src="/superboard/data/editor/2402/poster.png" width="891" /></p></div>
+<ul class="file"><li><strong>첨부1</strong>
+<a href="https://chem.kw.ac.kr:443/superboard/lib/download.php?wm_table=notice&amp;wm_bid=18&amp;wm_num=0" class="filename">모집 포스터.png</a>
+</li></ul></div><div id="sb-footer"><a href="/kor/board/department" class="sb-btn">목록</a></div></div></div></body></html>"""
+
+
+@respx.mock
+async def test_chem_superboard_notice():
+    respx.get(CHEM_URL).mock(return_value=html(CHEM_PAGE))
+    data = payload(await notices.read_notice(CHEM_URL))
+    assert data["title"] == "외국계기업과 함께하는 글로벌 멘토링 참여자 모집 안내"
+    assert (data["date"], data["department"]) == ("2024-02-12", "화학과")
+    assert "기간 안에 신청하세요" in data["body"] and "목록" not in data["body"] and "학부 공지사항" not in data["body"]
+    assert [a["name"] for a in data["attachments"]] == ["모집 포스터.png"]
+    assert [i["url"] for i in data["images"]] == ["https://chem.kw.ac.kr/superboard/data/editor/2402/poster.png"]
+
+
+def test_a_hosts_first_board_names_its_department():
+    assert notices.DEPARTMENT_OF_HOST["electric.kw.ac.kr"] == "전기공학과"  # not its 취업 board's label
+    assert notices.DEPT_BOARDS["electricjob"][0] == "전기공학과 취업"
 
 
 @respx.mock

@@ -62,22 +62,24 @@ COLLEGE_OF_DEPARTMENT = {
                     "전자정보공과대학"),
     **dict.fromkeys(("컴퓨터정보공학부", "소프트웨어학부", "정보융합학부", "로봇학부"), "인공지능융합대학"),
     **dict.fromkeys(("건축공학과", "화학공학과", "건축학과"), "공과대학"),
-    "스포츠융합과학과": "자연과학대학",
+    **dict.fromkeys(("스포츠융합과학과", "화학과"), "자연과학대학"),
     **dict.fromkeys(("국어국문학과", "영어산업학과", "산업심리학과", "동북아문화산업학부", "미디어커뮤니케이션학부"),
                     "인문사회과학대학"),
     **dict.fromkeys(("법학부", "행정학과"), "정책법학대학"),
     **dict.fromkeys(("경영학부", "국제통상학부"), "경영대학"),
-    **dict.fromkeys(("금융부동산법무학과", "게임콘텐츠학과", "스포츠상담재활학과"), "참빛인재대학"),
+    **dict.fromkeys(("금융부동산법무학과", "게임콘텐츠학과", "스포츠상담재활학과", "스마트전기전자학과"), "참빛인재대학"),
     "자율전공학부": "인제니움학부대학",
 }
 # The department and college boards kw-campus collects, by the name the public API gives them as
 # category (kw-campus checks this list against its own board table). A department not here has no
 # board of its own in the public data; one whose college is not here gets no college posts either.
+# "전기공학과 취업" is 전기공학과's second board: its rows keep department "전기공학과" (_mine finds them).
 DEPARTMENT_BOARDS = frozenset({
-    "인공지능융합대학", "전자정보공과대학", "전자공학과", "전자통신공학과", "전자융합공학과", "전기공학과", "전자재료공학과",
-    "반도체시스템공학부", "법학부", "건축공학과", "인문사회과학대학", "국어국문학과", "영어산업학과", "산업심리학과",
-    "동북아문화산업학부", "행정학과", "경영대학", "참빛인재대학", "금융부동산법무학과", "게임콘텐츠학과", "스포츠상담재활학과",
-    "인제니움학부대학", "화학공학과", "스포츠융합과학과", "건축학과", "미디어커뮤니케이션학부", "자율전공학부",
+    "인공지능융합대학", "전자정보공과대학", "전자공학과", "전자통신공학과", "전자융합공학과", "전기공학과", "전기공학과 취업",
+    "전자재료공학과", "반도체시스템공학부", "법학부", "건축공학과", "인문사회과학대학", "국어국문학과", "영어산업학과",
+    "산업심리학과", "동북아문화산업학부", "행정학과", "경영대학", "참빛인재대학", "금융부동산법무학과", "게임콘텐츠학과",
+    "스포츠상담재활학과", "스마트전기전자학과", "인제니움학부대학", "화학공학과", "화학과", "스포츠융합과학과", "건축학과",
+    "미디어커뮤니케이션학부", "자율전공학부",
 })
 # The public API's generic "every department and college board" category (no personal data).
 DEPARTMENT_CATEGORY = "학과"
