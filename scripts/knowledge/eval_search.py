@@ -4,6 +4,12 @@ copied from the entry), then kw_mcp.knowledge.search must rank the right entry i
     python eval_search.py --budget 45            # one call writes out/search-eval-questions.json, then scores it
     python eval_search.py --score                # score again without a call
     python eval_search.py --score --augment      # add each missed question to its entry (up to 6 per entry)
+    python eval_search.py --heldout              # no call: each entry's last question, held out of the index
+
+--heldout is how school_guide's relevance floor (knowledge.MATCH_FLOOR, MATCH_STRONG) is set: every entry with
+4+ questions loses its last one (often a phrasing an earlier eval added), the index is built without them, and
+each held-out question is asked. It reports hit@3 as search ranks it and hit@3 counting only answers at or above
+the floor, plus how often the match is strong. Out-of-scope questions are in tests/test_knowledge.py.
 """
 
 from __future__ import annotations
@@ -85,12 +91,49 @@ def score(augment: bool = False) -> dict:
     return result
 
 
+def heldout() -> dict:
+    """hit@3 on held-out questions, before and after school_guide's relevance floor (no API call)."""
+    import copy
+    import sys
+
+    from kbcommon import SRC
+    sys.path.insert(0, str(SRC))
+    from kw_mcp import datasync, knowledge
+
+    snap = datasync.snapshot()
+    kb = knowledge._load(snap)
+    entries = copy.deepcopy(kb["entries"])
+    held = [(e["id"], e["questions"].pop()) for e in entries if len(e["questions"]) >= 4]
+    real_load = knowledge._load
+    knowledge._load = lambda s: {**kb, "entries": entries}  # the index without the held-out questions
+    knowledge._index.cache_clear()
+    try:
+        hit = kept = strong = 0
+        for eid, question in held:
+            ranked = knowledge._ranked(question)[:3]
+            ids = [entries[i]["id"] for i, *_ in ranked]
+            if eid in ids:
+                hit += 1
+                kept += ranked[ids.index(eid)][1] >= knowledge.MATCH_FLOOR
+            strong += any(s >= knowledge.MATCH_STRONG and k for _, s, k in ranked if s >= knowledge.MATCH_FLOOR)
+    finally:
+        knowledge._load = real_load
+        knowledge._index.cache_clear()
+    n = len(held)
+    return {"questions": n, "hit@3": round(hit / n, 3), "hit@3_with_floor": round(kept / n, 3),
+            "strong": round(strong / n, 3), "floor": knowledge.MATCH_FLOOR, "strong_at": knowledge.MATCH_STRONG}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--budget", type=float, default=45.0)
     ap.add_argument("--score", action="store_true")
     ap.add_argument("--augment", action="store_true")
+    ap.add_argument("--heldout", action="store_true")
     args = ap.parse_args()
+    if args.heldout:
+        print(json.dumps(heldout(), ensure_ascii=False))
+        return
     if not args.score:
         write_questions(args.budget)
     r = score(args.augment)

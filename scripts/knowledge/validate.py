@@ -1,5 +1,6 @@
 """Checks the shipped knowledge data: schema, sources, quotes, personal-name patterns, link hosts (no URL
-shorteners; only the allow-list below), curricula files.
+shorteners; only the allow-list below), valid_until on answers that give one term's dates (term_dates.py),
+no writer memos among the gaps (clean_gaps.py), curricula files.
 
     python validate.py          # exit 1 and a list of problems if anything is off
 """
@@ -9,8 +10,11 @@ from __future__ import annotations
 import json
 import re
 import sys
+from datetime import date
 
+from clean_gaps import MEMO
 from kbcommon import KNOWLEDGE
+from term_dates import valid_until
 
 CATEGORIES = {"수강신청", "재수강·성적", "계절학기", "수업·출석", "학적변동", "졸업", "다전공", "전과·전공배정",
               "학점교류·교환학생", "장학", "등록·등록금", "증명서·학생증", "기숙사", "셔틀·교통", "도서관",
@@ -106,8 +110,15 @@ def main() -> int:
     ids = [e["id"] for e in faq["entries"]]
     if len(ids) != len(set(ids)):
         problems.append("duplicate ids")
+    built = date.fromisoformat(faq["version"]["built_at"])
     for e in faq["entries"]:
         problems += [f"{e.get('id')}: {x}" for x in entry_problems(e)]
+        if "valid_until" in e and not DATE.match(str(e["valid_until"])):
+            problems.append(f"{e.get('id')}: valid_until {e['valid_until']!r}")
+        elif "valid_until" not in e and isinstance(e.get("answer"), str) and valid_until(e, built):
+            problems.append(f"{e.get('id')}: dated answer without valid_until (python term_dates.py)")
+    for cat, lines in faq.get("gaps", {}).items():
+        problems += [f"gaps {cat}: writer memo, not a gap (python clean_gaps.py): {g[:60]}" for g in lines if MEMO.search(g)]
     index = json.loads((KNOWLEDGE / "curricula" / "index.json").read_text(encoding="utf-8"))
     for d in index["departments"]:
         for y in d["admission_years"]:

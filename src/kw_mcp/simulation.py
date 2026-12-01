@@ -30,9 +30,7 @@ MET, NOT_MET, CHECK, NOT_APPLICABLE = "충족", "미충족", "확인 필요", "�
 DISCLAIMER = "Daple(다전공 플래너)과 같은 기준으로 계산한 참고 결과입니다. 공식 판정과 신청은 Daple과 학과사무실에서 확인하세요."
 GRADUATION_DISCLAIMER = "참고용 계산입니다. 공식 판정은 학교 다전공 플래너(Daple)나 학과사무실에서 확인하세요."
 REPORT = "규정이 바뀌었거나 틀린 곳은 디스코드 #알림-설정의 '제보하기'(또는 /제보)로 알려 주세요."
-DAPLE_BASIS = "Daple 과정 과목 목록(2026-11-07) 기준"
-COURSE_MATCHING = ("Daple 과정 과목 목록(2026-11-07)과 성적표 학정번호(과목번호 4자리 + 개설 학과 코드)를 맞춰 봤어요. "
-                   "학과 코드는 KLAS 학과 목록으로 확인했고, 맞춰 보지 못한 과정은 course_matching.reasons에 이유가 있어요.")
+TRANSFER_MAJOR = "편입생은 학번 연도로 고른 학점 표가 맞지 않을 수 있어요. 학과 사무실에서 확인하세요."
 # Daple's snapshot shows one version of each 복수·부전공 target (basis admission, version_year): the one for
 # the snapshot's own cohort. That cohort is 2024학번 or earlier (it shows the 전정대 targets' 2017 version, 54,
 # where the 2025 table has 45), so a target's Daple value is used from its version_year to this admission
@@ -89,6 +87,23 @@ def _rules(name: str, snap: datasync.Active | None) -> dict[str, Any]:
 
 
 rules.cache_clear = _rules.cache_clear  # type: ignore[attr-defined]
+
+
+def _daple_source() -> dict[str, Any]:
+    """The Daple snapshot rules/track_courses.json was built from (its source entry: id, checked_at)."""
+    version = rules("track_courses")["version"]
+    found = next((x for x in version.get("sources", []) if str(x.get("id", "")).startswith("daple")), None)
+    return found or {"id": "daple", "checked_at": version.get("built_at")}
+
+
+def daple_basis() -> str:
+    return f"Daple 과정 과목 목록({_daple_source().get('checked_at')}) 기준"
+
+
+def course_matching_note() -> str:
+    return (f"Daple 과정 과목 목록({_daple_source().get('checked_at')})과 성적표 학정번호(과목번호 4자리 + 개설 학과 코드)를 "
+            "맞춰 봤어요. 학과 코드는 KLAS 학과 목록으로 확인했고, 맞춰 보지 못한 과정은 course_matching.reasons에 이유가 "
+            "있어요.")
 
 
 def _int(value: Any) -> int | None:
@@ -301,6 +316,21 @@ def _curriculum_ref(table: dict[str, Any]) -> dict[str, Any]:
             "scope": table.get("scope"), "sources": (table.get("version") or {}).get("sources")}
 
 
+def _years_covered(table: dict[str, Any], department: str | None, year: int | None) -> int | None:
+    """Up to which 학년 a required-only list goes, when it stops short of the last one. Those lists read the
+    school's 필수과목표 diagonally (2학년 = the admission year + 1 row), and the newest table (must_YYYY in its
+    sources) has no row for later years yet. None when the list covers every 학년 (or the full course table)."""
+    if table.get("scope") != "required_only" or year is None:
+        return None
+    urls = [str(x.get("url") if isinstance(x, dict) else x) for x in
+            [*(table.get("sources") or []), *((table.get("version") or {}).get("sources") or [])]]
+    rows = [int(y) for u in urls for y in re.findall(r"must_(\d{4})", u)]
+    if not rows:
+        return None
+    through = max(rows) - year + 1
+    return through if through < (5 if department == "건축학과" else 4) else None
+
+
 def _required_estimate(department: str | None, year: int | None,
                        grades: list[dict[str, Any]] | None) -> dict[str, Any] | None:
     """전필 of my department's curriculum (knowledge base) not found among my passed courses, by name."""
@@ -309,11 +339,20 @@ def _required_estimate(department: str | None, year: int | None,
     if not required or grades is None:
         return None
     passed = {_key(c.get("course")) for s in grades for c in s.get("courses") or [] if _passed(c)}
-    return {"estimated": True, "required": [c["name"] for c in required],
-            "not_passed": [c["name"] for c in required if not _course_keys(c) & passed],
-            "curriculum": _curriculum_ref(table or {}),
-            "note": "학과 교육과정 자료의 전필 과목을 성적표 과목명과 맞춰 본 추정입니다. 학년별 공식 전공필수 목록은 "
-                    "학과 사무실에서 확인하세요."}
+    out: dict[str, Any] = {
+        "estimated": True, "required": [c["name"] for c in required],
+        "not_passed": [c["name"] for c in required if not _course_keys(c) & passed],
+        "curriculum": _curriculum_ref(table or {}),
+        "note": "학과 교육과정 자료의 전필 과목을 성적표 과목명과 맞춰 본 추정입니다. 학년별 공식 전공필수 목록은 "
+                "학과 사무실에서 확인하세요."}
+    through = _years_covered(table or {}, department, year)
+    if through is not None:
+        out["covers"] = f"{through}학년까지만 포함"
+    if not out["not_passed"]:
+        out["not_passed_note"] = (
+            f"목록의 전필은 다 찾았지만 {through}학년까지만 본 거예요. 그 뒤 학년 전필은 아직 자료에 없어요."
+            if through is not None else "목록의 전필은 다 찾았어요. 이게 전부인지는 학과 사무실에서 확인하세요.")
+    return out
 
 
 def daple_track(program_code: str | None = None, kind: str | None = None,
@@ -335,9 +374,9 @@ def course_matching(entry: dict[str, Any] | None, required: int | None,
     code isn't known is shown as unconfirmed, never counted. Estimated, Daple's list as the basis."""
     if entry is None or not entry["matching"]["reliable"]:
         reasons = entry["matching"]["reasons"] if entry else ["Daple 과정 과목 목록에 이 과정이 없어요."]
-        return {"reliable": False, "reasons": reasons, "basis": DAPLE_BASIS}
+        return {"reliable": False, "reasons": reasons, "basis": daple_basis()}
     if grades is None:
-        return {"reliable": True, "computed": False, "reason": "성적표를 못 읽어서 맞춰 보지 못했어요.", "basis": DAPLE_BASIS}
+        return {"reliable": True, "computed": False, "reason": "성적표를 못 읽어서 맞춰 보지 못했어요.", "basis": daple_basis()}
     codes = rules("track_courses")["department_codes"]
     owner = {prefix: dept for dept, v in codes.items() for prefix in v["course_code_prefixes"]}
     listed = {number: dept for number, dept in entry["courses"]}  # a number appears once per list
@@ -365,7 +404,7 @@ def course_matching(entry: dict[str, Any] | None, required: int | None,
             found[kind].append({"course": c.get("course"), "code": c.get("code"), "credits": c.get("credits") or 0,
                                 **({"in_progress": True} if not c.get("grade") else {})})
     credits = {k: sum(c["credits"] for c in v) for k, v in found.items()}
-    out: dict[str, Any] = {"reliable": True, "estimated": True, "basis": DAPLE_BASIS, "required_credits": required,
+    out: dict[str, Any] = {"reliable": True, "estimated": True, "basis": daple_basis(), "required_credits": required,
                            "recognized_credits": credits["recognized"],
                            "remaining_credits": None if required is None else max(0, required - credits["recognized"]),
                            "recognized_courses": found["recognized"]}
@@ -672,7 +711,7 @@ def _applied_track(entry: dict[str, Any], me: dict[str, Any], row: dict[str, Any
         else:
             out["name"] = track["name"]
             credits = {"required_credits": _linked_credits(track, year) if kind == "연계전공" else track.get("required_credits"),
-                       "basis": "Daple 과정 이수학점", "source_ids": ["daple-2026-11-07"]}
+                       "basis": "Daple 과정 이수학점", "source_ids": [_daple_source()["id"]]}
             entry_courses = daple_track(program_code=track.get("program_code"))
     elif kind == "심화전공":
         credits = {"required_credits": (row or {}).get("advanced_major_total"), "basis": _row_label(year, row)}
@@ -732,6 +771,15 @@ def _plan(major: dict[str, Any] | None, tracks: list[dict[str, Any]]) -> dict[st
     return plan
 
 
+def _major_status(major: dict[str, Any]) -> str:
+    """주전공 학점 in one word for the summary: the path that applies with my 다전공 when there is one, else the
+    same verdict on every path that applies (they differ: which path is mine is 확인 필요)."""
+    if "applies" in major:
+        return major["applies"].get("status") or CHECK
+    shown = {p["status"] for p in major["paths"] if p["status"] != NOT_APPLICABLE}
+    return shown.pop() if len(shown) == 1 else CHECK
+
+
 def graduation_outlook(record: dict[str, Any], totals: dict[str, Any], grades: list[dict[str, Any]] | None,
                        gen_ed: dict[str, Any], applied: list[dict[str, Any]] | None = None, language: Any = None,
                        today: date | None = None) -> dict[str, Any]:
@@ -766,6 +814,8 @@ def graduation_outlook(record: dict[str, Any], totals: dict[str, Any], grades: l
     for path, required, why in _major_paths(year, row):
         if required is None:
             paths.append(_item(path, NOT_APPLICABLE, reason=why))
+        elif me["transfer"]:  # the table is picked by admission year, which a transfer student's 학번 may not tell
+            paths.append(_item(path, CHECK, required=required, earned=major_earned, reason=TRANSFER_MAJOR))
         elif major_earned is None:
             paths.append(_item(path, CHECK, required=required, reason="KLAS 전공 취득 학점을 읽지 못했습니다."))
         else:
@@ -782,11 +832,14 @@ def graduation_outlook(record: dict[str, Any], totals: dict[str, Any], grades: l
     tracks = [t for e in rows if e.get("status") != "unavailable" and (t := _applied_track(e, me, row, grades, today))]
     unread = [e.get("kind") for e in rows if e.get("status") == "unavailable"]
     if rule := _major_rule([t["type"] for t in tracks], year, row, major_earned):
+        if me["transfer"]:
+            rule = {**{k: v for k, v in rule.items() if k != "remaining"}, "status": CHECK, "reason": TRANSFER_MAJOR}
         major["applies"] = rule
     ge = general_education_check(me, gen_ed, grades)
     others = _other_conditions(me, grades, tracks)
     summary: dict[str, list[str]] = {MET: [], NOT_MET: [], CHECK: []}
     for label, status in [("졸업학점", credits["status"]),
+                          ("주전공", _major_status(major)),
                           ("교양", MET if ge["met"] else NOT_MET if ge["met"] is False else CHECK),
                           *((o["id"], o["status"]) for o in others)]:
         if status in summary:
@@ -1134,7 +1187,7 @@ def multi_major_options(record: dict[str, Any], grades: list[dict[str, Any]] | N
                                  "track에 이름을 주면 자세히 봅니다.")
     shown = tuple(k for k in TYPES if k in kinds) or TYPES
     answer["types"] = {t: _type_summary(t, me, row, grades) for t in shown}
-    answer["course_matching"] = COURSE_MATCHING + ("" if asked else " track에 과정이나 학과 이름을 주면 내 성적표와 맞춰 봅니다.")
+    answer["course_matching"] = course_matching_note() + ("" if asked else " track에 과정이나 학과 이름을 주면 내 성적표와 맞춰 봅니다.")
     if notes:
         answer["notes"] = notes
     named = {m["track"]["name"] for m in found if "track" in m} if asked else None

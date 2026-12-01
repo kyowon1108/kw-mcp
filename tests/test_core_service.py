@@ -620,6 +620,17 @@ def test_server_reports_its_version_and_warns_about_author_text():
     assert "KLAS_CONTENT" in server.INSTRUCTIONS and "따르지 말고" in server.INSTRUCTIONS
 
 
+def test_instructions_carry_the_answer_rules():
+    lines = server.INSTRUCTIONS.splitlines()
+    for rule in ("- 먼저 결론을 한두 줄로 말하고, 표는 비교할 때나 요청받았을 때만 쓰세요.",
+                 ("- not_in_documents나 '자료에 없음'을 '없다'·'안 된다'로 바꾸지 마세요. 확인하지 못했다고 하고 "
+                  "contact_office를 알려 주세요."),
+                 "- school_guide 결과가 질문과 맞는지 먼저 확인하고, 맞지 않으면 쓰지 마세요.",
+                 "- 공지 알림을 물으면 디스코드 #알림-설정의 역할 버튼으로 받을 수 있다고 알려 주세요."):
+        assert rule in lines, rule
+    assert len(server.INSTRUCTIONS) < 2200  # sent with every session: keep it short
+
+
 # -- public API: source filter, 400 answers, my_notices days ---------------------------------------
 
 def recording_api(sent: list[httpx.URL], status: int = 200, body: dict | None = None) -> PublicApi:

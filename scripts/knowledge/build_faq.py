@@ -6,8 +6,12 @@ documents and fixes or drops what they don't support.
 
     python build_faq.py --dry-run                 # prompt sizes and cost guess, no API call
     python build_faq.py --budget 45 [--only 수강신청 졸업] [--workers 4] [--skip-review]
-    python build_faq.py --assemble                # out/faq-*.json -> src/kw_mcp/knowledge/faq.json
+    python build_faq.py --assemble --date 2026-11-07   # out/faq-*.json -> src/kw_mcp/knowledge/faq.json
     python build_faq.py --round6 --dry-run        # a later round's sizes and cost guess
+
+The run date (the "today" in the prompts, checked_at, last_verified, built_at) is --date YYYY-MM-DD, else the
+KB_RUN_DATE environment variable, else today. --assemble requires one of the two (the day the documents were
+fetched): it stamps last_verified, checked_at and valid_until, so it never takes today silently.
 
 --budget is the knowledge pipeline's total in the spend ledger, not one run's: to let a run spend X more, pass
 what the ledger already shows for "knowledge" plus X.
@@ -23,9 +27,17 @@ import json
 import os
 import re
 
+from clean_gaps import clean as clean_gaps
 from kbcommon import KNOWLEDGE, OUT, RAW, TEXT, dump_json, load_sources
+from term_dates import apply as set_valid_until
 
-CHECKED_AT = "2026-11-07"
+
+def run_date() -> str:
+    """The day this run checks the documents: KB_RUN_DATE (YYYY-MM-DD; --date sets it), else today."""
+    return datetime.date.fromisoformat(os.environ.get("KB_RUN_DATE") or datetime.date.today().isoformat()).isoformat()
+
+
+CHECKED_AT = run_date()
 CORE_DOCS = ["reg-hakchik", "reg-sihaeng"]
 CONTACT_DOCS = ["web-team-edu", "web-team-student", "web-team-intl", "web-team-finance", "web-team-career"]
 SLICES = {"web-info11": (1300, 34000), "web-info12": (0, 30000)}
@@ -369,8 +381,8 @@ PERSON_PATTERNS = [
     re.compile(r"(담당자|담당)\s?[:：]?\s?[가-힣]{2,4}\s?(\(|0\d)"),
 ]
 
-SYSTEM = """You build a Korean FAQ knowledge base for 광운대학교(Kwangwoon University) undergraduates. The source
-documents are official public pages and regulations, all checked on 2026-11-07 (today).
+SYSTEM_TEMPLATE = """You build a Korean FAQ knowledge base for 광운대학교(Kwangwoon University) undergraduates. The source
+documents are official public pages and regulations, all checked on {today} (today).
 
 Rules for every entry:
 - Use only the supplied documents. Never invent dates, amounts, credit limits, phone numbers, URLs or menu
@@ -398,6 +410,7 @@ Rules for every entry:
   both in one or two sentences and lower confidence. Never pick one silently. "" if none.
 - Where a rule depends on admission year, say which years; current rules are 2026학년도 unless stated.
 - id: "<prefix>-<short-english-slug>", lowercase, unique, e.g. "grade-retake-cap"."""
+SYSTEM = SYSTEM_TEMPLATE.replace("{today}", CHECKED_AT)
 
 ENTRY_SCHEMA = {
     "type": "object",
@@ -830,6 +843,10 @@ def assemble() -> dict:
             })
     for line in skipped:
         print("assemble:", line)
+    # gaps an entry now answers, writer memos and repeats go; dated answers get valid_until (clean_gaps.py,
+    # term_dates.py), so a rebuild doesn't bring back what those scripts took out
+    gaps = clean_gaps(gaps, {e["id"] for e in entries})
+    set_valid_until(entries, datetime.date.fromisoformat(CHECKED_AT))
     return {"entries": entries, "gaps": gaps}
 
 
@@ -849,7 +866,15 @@ def main() -> None:
     ap.add_argument("--round5", action="store_true", help="fifth round: ROUND5 -> faq-<prefix>-extra5.json")
     ap.add_argument("--round6", action="store_true", help="sixth round: ROUND6 -> faq-<prefix>-extra6.json")
     ap.add_argument("--reverify", action="store_true", help="re-check every low-confidence entry (per category)")
+    ap.add_argument("--date", help="run date YYYY-MM-DD (default: KB_RUN_DATE, else today)")
     args = ap.parse_args()
+    if args.assemble and not (args.date or os.environ.get("KB_RUN_DATE")):
+        ap.error("--assemble needs --date YYYY-MM-DD (or KB_RUN_DATE): the day the documents were fetched")
+    if args.date:
+        global CHECKED_AT, SYSTEM
+        os.environ["KB_RUN_DATE"] = args.date
+        CHECKED_AT = run_date()
+        SYSTEM = SYSTEM_TEMPLATE.replace("{today}", CHECKED_AT)
     if args.reverify:
         titles = _titles()
         cats = [c for c, _ in CATEGORIES if not args.only or c in args.only]
@@ -922,7 +947,7 @@ def main() -> None:
     if args.assemble:
         built = assemble()
         target = KNOWLEDGE / "faq.json"
-        doc = {"version": {"built_at": datetime.date.today().isoformat(), "checked_at": CHECKED_AT},
+        doc = {"version": {"built_at": CHECKED_AT, "checked_at": CHECKED_AT},
                "entries": built["entries"], "gaps": built["gaps"]}
         # atomic: a running reader (the eval, the MCP server) never sees a half-written file
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")

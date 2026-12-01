@@ -23,11 +23,11 @@ import math
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import datasync
+from . import KST, datasync
 
 DATA = Path(__file__).with_name("knowledge")  # the package's own copy (loaders go through datasync.read)
 REPORT_HINT = "틀린 정보는 디스코드 #알림-설정의 제보하기(또는 /제보)로 알려 주세요"
@@ -56,6 +56,16 @@ SYNONYMS = {
 }
 EXPANSION_WEIGHT = 0.5  # words added from SYNONYMS count half as much as the student's own words
 _WEIGHTS = {"questions": 3.0, "category": 2.0, "answer": 1.0, "conditions": 0.5, "how_to": 0.5}
+# school_guide's relevance floor, on an answer's score (the share of the question's own words, idf-weighted, the
+# entry has; 0..1). Below MATCH_FLOOR an answer is left out. A strong match scores MATCH_STRONG or more and has
+# every key word of the question (a word with KEY_WORD of the question's weight; its rarest bigram must be in the
+# entry, so "수학과 전공필수" is not strong on an entry about 전공필수 alone). Set with
+# scripts/knowledge/eval_search.py --heldout (hit@3 on in-scope questions) and tests/test_knowledge.py
+# OUT_OF_SCOPE (questions the documents don't cover: never strong).
+MATCH_FLOOR = 0.2
+MATCH_STRONG = 0.7
+KEY_WORD = 0.25
+_ENDINGS = set("야요임냐니여음함됨")  # a casual sentence ending on a word (언제야, 뭐임) is not what it asks about
 
 
 def _norm(text: str) -> str:
@@ -134,21 +144,67 @@ def _with_meta(e: dict[str, Any]) -> dict[str, Any]:
             "report": REPORT_HINT}
 
 
-def search(query: str, category: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
-    """Entries that best match a (casual) question, best first. `category` keeps one category only."""
-    if not query or not query.strip() or limit <= 0:
+def _word_share(query: str, entries: list[dict[str, Any]], postings: dict[str, list[tuple[int, float]]],
+                idf: dict[str, float]) -> tuple[Counter, set[int] | None]:
+    """How much of the question each entry has, and which entries have all its key words.
+
+    Each word of the question weighs the idf of its bigrams (a bigram no entry has counts as the rarest). An entry
+    gets a word's bigrams it contains, or the whole word when it has all of a synonym's bigrams (SYNONYMS: 국장
+    -> 국가장학금). Returns ({entry: share 0..1}, entries that have every key word, or None when no word is key)."""
+    unseen = math.log(1 + len(entries))
+
+    def holders(gram: str) -> set[int]:
+        return {i for i, _ in postings.get(gram, ())}
+
+    words = [(w, _grams(w[:-1] if len(w) >= 3 and w[-1] in _ENDINGS else w)) for w in _norm(query).split()]
+    weights = [sum(idf.get(g, unseen) * min(n, 2) for g, n in grams.items()) for _, grams in words]
+    whole = sum(weights) or 1.0
+    share: Counter = Counter()
+    keyed: set[int] | None = None
+    for (word, grams), weight in zip(words, weights):
+        got: Counter = Counter()
+        for g, n in grams.items():
+            for i in holders(g):
+                got[i] += idf.get(g, unseen) * min(n, 2)
+        by_synonym: set[int] = set()
+        for synonym in _expand(word).split():
+            if synonym_grams := _grams(synonym):
+                by_synonym |= set.intersection(*(holders(g) for g in synonym_grams))
+        for i in by_synonym:
+            got[i] = weight
+        for i, v in got.items():
+            share[i] += v / whole
+        if grams and weight >= KEY_WORD * whole:
+            have = holders(max(grams, key=lambda g: idf.get(g, unseen))) | by_synonym
+            keyed = have if keyed is None else keyed & have
+    return share, keyed
+
+
+def _ranked(query: str, category: str | None = None) -> list[tuple[int, float, bool]]:
+    """(entry index, score, has the key words) best first. The score is how much of the question the entry has
+    (_word_share, 0..1); the ranking itself is the field-weighted match, synonyms included."""
+    if not query or not query.strip():
         return []
     entries, postings, idf = _index(datasync.snapshot())
-    scores: Counter = Counter()
     wanted: Counter = Counter({g: min(n, 2) for g, n in _grams(query).items()})
     for gram, n in _grams(_expand(query)).items():
         wanted[gram] += EXPANSION_WEIGHT * min(n, 2)
+    scores: Counter = Counter()
     for gram, weight in wanted.items():
         for i, w in postings.get(gram, ()):
             scores[i] += idf[gram] * w * weight
-    ranked = [i for i, _ in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
-              if category is None or entries[i]["category"] == category]
-    return [_with_meta(entries[i]) for i in ranked[:limit]]
+    share, keyed = _word_share(query, entries, postings, idf)
+    return [(i, min(1.0, share[i]), keyed is None or i in keyed)
+            for i, _ in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+            if category is None or entries[i]["category"] == category]
+
+
+def search(query: str, category: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+    """Entries that best match a (casual) question, best first. `category` keeps one category only."""
+    if limit <= 0:
+        return []
+    entries = _index(datasync.snapshot())[0]
+    return [_with_meta(entries[i]) for i, *_ in _ranked(query, category)[:limit]]
 
 
 def entry(entry_id: str) -> dict[str, Any] | None:
@@ -179,22 +235,64 @@ _GUIDE_FIELDS = ("id", "category", "answer", "conditions_exceptions", "how_to", 
 _SOURCE_FIELDS = ("title", "regulation", "article", "effective_date", "url")
 
 
-def _guide_entry(e: dict[str, Any]) -> dict[str, Any]:
+NO_MATCH_NOTE = "광운대 자료에서 이 질문에 맞는 안내를 찾지 못했어요. 공지는 school_notices로 찾아 보세요."
+WEAK_NOTE = "질문과 딱 맞는 안내가 아닐 수 있어요. 맞는지 먼저 확인하고, 맞지 않으면 쓰지 마세요."
+STALE_PREFIX, PAST_DATE_PREFIX = "(지난 학기 기준) ", "(지난 일정 기준) "
+STALE_NOTE = "stale인 안내에 적힌 날짜는 이미 지났어요. 이번 학기 날짜는 공지로 확인하세요."
+GAPS_SHOWN = 5
+
+
+def _semester_end(day: date) -> date:
+    """The last day of the semester a day falls in (1학기 3~8월, 2학기 9월~다음 해 2월)."""
+    if 3 <= day.month <= 8:
+        return date(day.year, 8, 31)
+    return date(day.year + (day.month >= 9), 3, 1) - timedelta(days=1)
+
+
+def _guide_entry(e: dict[str, Any], score: float, today: date) -> dict[str, Any]:
     out = {k: e.get(k) for k in _GUIDE_FIELDS}
     out["question"] = e["questions"][0]
     out["sources"] = [{k: s[k] for k in _SOURCE_FIELDS if s.get(k)} for s in e.get("sources", [])]
+    out["score"] = round(score, 2)
+    try:
+        until = date.fromisoformat(str(e.get("valid_until") or ""))
+    except ValueError:
+        until = None
+    if until is not None:
+        out["valid_until"] = until.isoformat()
+        if today > until:  # its dates are over: never shown as this term's
+            out["stale"] = True
+            out["answer"] = (STALE_PREFIX if today > _semester_end(until) else PAST_DATE_PREFIX) + out["answer"]
     return out
 
 
-def guide(question: str, category: str | None = None, limit: int = 3) -> dict[str, Any]:
-    """What the school_guide tool returns: the best entries for a student's question, trimmed for citing,
-    plus what the documents don't say for the top entry's category (so a gap is reported as a gap)."""
+def _related_gaps(question: str, gaps: list[str]) -> list[str]:
+    """At most GAPS_SHOWN gap lines that share the question's words, most related first: the same share as the
+    answers' score, with each gap line standing in for an entry."""
+    entries, _, idf = _index(datasync.snapshot())
+    postings: dict[str, list[tuple[int, float]]] = defaultdict(list)
+    for n, line in enumerate(gaps):
+        for g in _grams(line):
+            postings[g].append((n, 1.0))
+    share, _ = _word_share(question, entries, postings, idf)
+    return [gaps[n] for n, v in sorted(share.items(), key=lambda kv: (-kv[1], kv[0])) if v > 0][:GAPS_SHOWN]
+
+
+def guide(question: str, category: str | None = None, limit: int = 3, today: date | None = None) -> dict[str, Any]:
+    """What the school_guide tool returns: the best entries for a student's question, trimmed for citing, each
+    with its score, and match "strong"|"weak"; plus up to 5 gaps of the top entry's category that touch the
+    question (so a gap is reported as a gap). Below MATCH_FLOOR nothing is returned as an answer. An entry past
+    its valid_until is stale and its answer says so: today is Korea's (the bridge's Lambda runs in UTC)."""
     kb = load()
+    today = today or datetime.now(KST).date()
     if category and category not in categories():
         category = None
-    hits = search(question, category, max(1, min(limit, 5)))
+    entries = _index(datasync.snapshot())[0]
+    # the floor first, then the limit: a weak entry ranked high must not push a relevant one out
+    ranked = [r for r in _ranked(question, category) if r[1] >= MATCH_FLOOR][:max(1, min(limit, 5))]
+    hits = [(entries[i], score) for i, score, _ in ranked]
     out: dict[str, Any] = {
-        "answers": [_guide_entry(e) for e in hits],
+        "answers": [_guide_entry(e, score, today) for e, score in hits],
         "version": {"built_at": kb["version"].get("built_at"),
                     "basis": "광운대 학칙·시행세칙·내규, 학사안내 페이지, Daple 다전공 플래너"},
         "note": GUIDE_NOTE,
@@ -202,12 +300,16 @@ def guide(question: str, category: str | None = None, limit: int = 3) -> dict[st
     }
     if not hits:
         out["categories"] = categories()
-        out["note"] = ("지식베이스에서 찾지 못했습니다. school_notices로 공지를 찾거나 학교 홈페이지를 확인하세요. "
-                       + GUIDE_NOTE)
+        out["note"] = NO_MATCH_NOTE
         return out
-    gaps = kb["gaps"].get(hits[0]["category"]) if isinstance(kb["gaps"], dict) else None
-    if gaps:
-        out["not_in_documents"] = list(gaps)
+    out["match"] = "strong" if any(score >= MATCH_STRONG and keyed for _, score, keyed in ranked) else "weak"
+    if out["match"] == "weak":
+        out["match_note"] = WEAK_NOTE
+    if any(a.get("stale") for a in out["answers"]):
+        out["stale_note"] = STALE_NOTE
+    gaps = kb["gaps"].get(hits[0][0]["category"]) if isinstance(kb["gaps"], dict) else None
+    if gaps and (related := _related_gaps(question, list(gaps))):
+        out["not_in_documents"] = related
     return out
 
 

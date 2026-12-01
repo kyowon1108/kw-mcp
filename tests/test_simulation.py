@@ -312,7 +312,7 @@ async def test_each_type_for_a_2025_student():
     eligibility = {e["rule"][:5]: e for e in out["eligibility"]}
     assert eligibility["신청 자격"]["status"] == "충족" and eligibility["신청 자격"]["have"] == 3
     assert any("최대 2개" in r["rule"] for r in out["limits"])
-    assert out["course_matching"].startswith(simulation.COURSE_MATCHING)
+    assert out["course_matching"].startswith(simulation.course_matching_note())
 
 
 async def test_major_credit_reduction_follows_the_year_and_type():
@@ -824,3 +824,77 @@ def test_the_built_wheel_carries_the_rules_data(tmp_path):
     with zipfile.ZipFile(built) as wheel:
         for name in RULES_FILES:
             assert wheel.read(f"kw_mcp/{name}") == (ROOT / "src" / "kw_mcp" / name).read_bytes()
+
+
+# --- audit fixes: the summary shows the 주전공, transfer students, partial 전필 lists, Daple date from data ---------
+
+async def test_the_summary_says_where_the_major_stands():
+    # 2024 경영학부, 30 major credits: short on every path (54, 45 with 복수·연계, 70 심화) -> 미충족, not hidden.
+    short = await service(SimClient(2024, "경영학부", major=30)).graduation_outlook()
+    assert "주전공" in short["summary"]["미충족"]
+    # 2019 컴퓨터정보공학부, 57: 54 (복수·연계) met, 60 (단일) not; which path is mine isn't known.
+    mixed = await service(STUDENTS["2019 인공지능융합대학"]()).graduation_outlook()
+    assert "주전공" in mixed["summary"]["확인 필요"]
+    # With an applied 다전공 the path that applies decides (2025 행정학과 + 부전공: 45, 30 earned).
+    applied = await service(AppliedClient(2025, "행정학과", applied=[ROBOT_MINOR])).graduation_outlook()
+    assert applied["major_credits"]["applies"]["status"] == "미충족" and "주전공" in applied["summary"]["미충족"]
+    done = await service(SimClient(2024, "경영학부", major=80)).graduation_outlook()
+    assert "주전공" in done["summary"]["충족"]
+
+
+async def test_transfer_students_major_paths_need_checking():
+    moved = await service(SimClient(2024, "경영학부", prevHakjumNum=70, majorHakjum=30, major=80)).graduation_outlook()
+    paths = [p for p in moved["major_credits"]["paths"] if p["status"] != "해당 없음"]
+    assert paths and all(p["status"] == "확인 필요" and p["reason"] == simulation.TRANSFER_MAJOR for p in paths)
+    assert "주전공" in moved["summary"]["확인 필요"] and "주전공" not in moved["summary"]["충족"]
+    with_minor = await service(AppliedClient(2025, "행정학과", applied=[ROBOT_MINOR], prevHakjumNum=65)).graduation_outlook()
+    rule = with_minor["major_credits"]["applies"]
+    assert rule["status"] == "확인 필요" and "remaining" not in rule and "편입" in rule["reason"]
+
+
+def required_only(department: str, year: int, *names: str) -> dict[str, Any]:
+    """A 필수과목표-based list as the knowledge base has it (diagonal rows up to must_2026)."""
+    return {"department": department, "admission_year": year, "scope": "required_only", "basis": "테스트용",
+            "courses": [{"name": n, "type": "전필", "credits": 3, "year_level": 2, "note": None} for n in names],
+            "sources": [{"title": "필수과목표", "url": "https://www.kw.ac.kr/ko/life/must_2026_17.xls"}],
+            "version": {"built_at": "2026-11-07", "sources": ["https://www.kw.ac.kr/ko/life/must_2026_17.xls"]}}
+
+
+async def test_a_partial_required_list_says_so_and_is_never_complete(no_curriculum):
+    no_curriculum[("행정학과", 2025)] = required_only("행정학과", 2025, "행정학원론")
+    out = await service(SimClient(2025, "행정학과", semesters=[{"thisYear": "2025", "hakgi": "2", "sungjukList": [
+        course("행정학원론", "전필")]}])).graduation_outlook()
+    estimate = next(o for o in out["other_conditions"] if o["id"] == "required_courses")["estimate"]
+    assert estimate["covers"] == "2학년까지만 포함" and estimate["not_passed"] == []
+    assert "2학년까지만" in estimate["not_passed_note"] and "아직 자료에 없어요" in estimate["not_passed_note"]
+    # A list that reaches the 4학년 row has no such limit, but an empty not_passed still isn't called complete.
+    no_curriculum[("행정학과", 2022)] = required_only("행정학과", 2022, "행정학원론")
+    older = await service(SimClient(2022, "행정학과", semesters=[{"thisYear": "2023", "hakgi": "1", "sungjukList": [
+        course("행정학원론", "전필")]}])).graduation_outlook()
+    estimate = next(o for o in older["other_conditions"] if o["id"] == "required_courses")["estimate"]
+    assert "covers" not in estimate and "학과 사무실" in estimate["not_passed_note"]
+    # 건축학과 (5년제): 2022학번 reaches the 5학년 row only in 2026 -> 2023학번 stops at 4.
+    no_curriculum[("건축학과", 2023)] = required_only("건축학과", 2023, "건축설계1")
+    arch = simulation._required_estimate("건축학과", 2023, [])
+    assert arch["covers"] == "4학년까지만 포함"
+
+
+def test_the_daple_date_comes_from_the_data(monkeypatch):
+    source = simulation._daple_source()
+    assert source["id"].startswith("daple") and source["checked_at"]
+    assert simulation.daple_basis() == f"Daple 과정 과목 목록({source['checked_at']}) 기준"
+    assert source["checked_at"] in simulation.course_matching_note()
+    real = simulation.rules
+
+    def newer(name: str) -> dict[str, Any]:
+        data = real(name)
+        if name != "track_courses":
+            return data
+        sources = [{**s, "id": "daple-2027-03-02", "checked_at": "2027-03-02"} if s["id"].startswith("daple") else s
+                   for s in data["version"]["sources"]]
+        return {**data, "version": {**data["version"], "sources": sources}}
+
+    monkeypatch.setattr(simulation, "rules", newer)
+    assert simulation.daple_basis() == "Daple 과정 과목 목록(2027-03-02) 기준"
+    assert simulation.course_matching(None, None, None)["basis"] == "Daple 과정 과목 목록(2027-03-02) 기준"
+    assert "2027-03-02" in simulation.course_matching_note()
