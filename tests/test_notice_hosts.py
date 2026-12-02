@@ -91,6 +91,55 @@ def test_the_board_table_is_unchanged():
     assert DEPT_BOARDS["career"] == ("경력개발팀", JOB, "/community/notice.php", "A")
 
 
+@pytest.mark.parametrize("path", ["/mobile/recommend/a.png", "/internship/a.pdf", "/give/story.php",
+                                  "/notice/news.php"])
+def test_job_kw_keeps_off_all_six_robots_prefixes(path):
+    # the same six prefixes as kwcampus.politeness.ROBOTS["job.kw.ac.kr"]
+    assert len(notices.HOST_DISALLOWED[JOB]) == 6
+    with pytest.raises(NoticeError, match="읽지 말라고"):
+        check_url(f"https://{JOB}{path}", asset=True)
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("http://dongmoon.kw.ac.kr/bbs/board.php?bo_table=notice&wr_id=86",
+     "https://www.kwuaa.com/bbs/board.php?bo_table=notice&wr_id=86"),
+    ("https://kwuaa.com/bbs/board.php?bo_table=notice&wr_id=86",
+     "https://www.kwuaa.com/bbs/board.php?bo_table=notice&wr_id=86"),
+    ("https://ce.kw.ac.kr/administration/notice.php?admin_mode=read&no=7",
+     "https://aicon.kw.ac.kr/administration/notice.php?admin_mode=read&no=7"),
+    ("cni.kw.ac.kr/administration/notice.php?no=7", "https://aicon.kw.ac.kr/administration/notice.php?no=7"),
+    ("https://kw.ac.kr/ko/life/notice.jsp?BoardMode=view&DUID=1",
+     "https://www.kw.ac.kr/ko/life/notice.jsp?BoardMode=view&DUID=1"),
+])
+def test_alias_hosts_are_read_from_the_sites_own_name(url, expected):
+    assert check_url(url) == expected
+
+
+@pytest.mark.parametrize(("target", "name"), [
+    ("https://rule.kw.ac.kr/lmxsrv/law/lawFullContent.do?SEQ=21", "학칙·규정"),
+    ("https://www.kwu-studentcouncil.co.kr/notices/12", "총학생회"),
+    ("https://internship.kw.ac.kr/home/notice/view.do?bbsSeq=3", "현장실습"),
+])
+def test_cite_only_sites_say_to_give_the_link(target, name):
+    with pytest.raises(NoticeError) as e:
+        check_url(target)
+    message = str(e.value)
+    assert message.startswith(name) and "링크를 그대로" in message
+    assert "school_notices" not in message  # the bridge's tools are named differently
+
+
+@pytest.mark.parametrize("pid", ["council-123", "internship-45"])
+def test_cite_only_post_ids_say_to_give_the_link(pid):
+    with pytest.raises(NoticeError, match="링크를 그대로"):
+        url_for_post_id(pid)
+
+
+def test_the_off_list_message_names_no_tool():
+    with pytest.raises(NoticeError) as e:
+        check_url("https://www.other-university.ac.kr/notice/1")
+    assert "주소만 읽습니다(www.other-university.ac.kr)" in str(e.value) and "school_notices" not in str(e.value)
+
+
 GNU_POST = """<html><head><title>장학생 선발 안내 &gt; 공지/행사안내 | 광운대학교 총동문회</title></head><body>
 <article id="bo_v"><header><h2 class="kn">2026년도 장학생 선발 안내</h2></header>
 <section id="bo_v_info"><h2>페이지 정보</h2><span class="sound_only">작성자</span> <strong>사무국</strong>

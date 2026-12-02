@@ -5,6 +5,9 @@ write results under evals/results/round<N>/.
     ... python evals/run.py --round 2 --dry-run      # what round 2 would re-run, and its estimated cost
     ... python evals/run.py --round 2                # re-run failing cases and changed categories
     ... python evals/run.py --round 1 --summary      # rebuild summary.md from results.jsonl only
+    ... python evals/run.py --grade routing --questions evals/routing.jsonl --dry-run   # see evals/routing.py
+    ... python evals/run.py --public record          # also save every public API answer (--public-file)
+    ... python evals/run.py --public replay          # public data only from that file, never the live API
 
 Round 1 runs every question and keeps a reserve of the budget for round 2. Round 2 re-runs the
 round-1 failures plus every case in a category whose tools changed (a new tool, or a tool whose
@@ -32,10 +35,11 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from evals import harness, judge, llm
+from evals import harness, judge, llm, routing
 
 EVALS = Path(__file__).resolve().parent
 QUESTIONS = EVALS / "questions.jsonl"
+PUBLIC_RECORDING = EVALS / "fixtures" / "public_recording.json"
 RESULTS = EVALS / "results"
 CASE_TIMEOUT_S = 900.0
 ROUND1_RESERVE_USD = 10.0
@@ -250,6 +254,8 @@ def summarize(rows: list[dict[str, Any]], errors: list[dict[str, Any]], meta: di
 
 async def main(args: argparse.Namespace) -> int:
     logging.getLogger().setLevel(logging.WARNING)  # no per-request INFO lines from the HTTP clients
+    if args.grade == "routing":
+        return await routing.run_round(args)
     questions = load_questions(Path(args.questions))
     if not questions:
         print(f"no questions in {args.questions}")
@@ -261,7 +267,8 @@ async def main(args: argparse.Namespace) -> int:
         return write_summary(out, args)
     if args.rejudge:
         return await rejudge(out, questions, args)
-    tools = await harness.build_toolset(out, provisional=args.provisional)
+    tools = await harness.build_toolset(out, provisional=args.provisional, public_mode=args.public,
+                                        public_file=Path(args.public_file))
     catalog = judge.tool_catalog(tools.definitions)
     meta_file = out / "run_meta.json"
     meta = {"round": args.round, "model": llm.MODEL, "effort": args.effort, "judge_effort": args.judge_effort,
@@ -329,6 +336,8 @@ async def main(args: argparse.Namespace) -> int:
 
     await asyncio.gather(*(one(q) for q in todo))
     await tools.public.aclose()
+    if hasattr(tools.public, "save"):
+        tools.public.save()
     return write_summary(out, args)
 
 
@@ -412,6 +421,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true", help="print the selection and cost estimate; no API calls")
     p.add_argument("--summary", action="store_true", help="only rebuild summary.md from results.jsonl")
     p.add_argument("--rejudge", help="grade saved answers again with the current judge: comma-separated ids or 'all'")
+    p.add_argument("--grade", default="answer", choices=["answer", "routing"],
+                   help="answer: judge every case (default); routing: score tool routing from the calls, judge only "
+                   "cases with judge: true, max 6 turns (evals/routing.py)")
+    p.add_argument("--public", default="live", choices=list(harness.PUBLIC_MODES),
+                   help="public API: live (default), record (live, and save answers to --public-file), "
+                   "replay (only from --public-file; school-site reads stay live behind the site gate)")
+    p.add_argument("--public-file", default=str(PUBLIC_RECORDING), help=f"recording for --public (default {PUBLIC_RECORDING})")
     args = p.parse_args(argv)
     if args.reserve is None:
         args.reserve = ROUND1_RESERVE_USD if args.round == 1 else 0.0

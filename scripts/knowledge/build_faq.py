@@ -29,6 +29,7 @@ import re
 
 from clean_gaps import clean as clean_gaps
 from kbcommon import KNOWLEDGE, OUT, RAW, TEXT, dump_json, load_sources
+from manual_entries import merge as merge_manual
 from term_dates import apply as set_valid_until
 
 
@@ -843,6 +844,7 @@ def assemble() -> dict:
             })
     for line in skipped:
         print("assemble:", line)
+    entries = merge_manual(entries)  # hand-written entries (manual_entries.json) survive a rebuild
     # gaps an entry now answers, writer memos and repeats go; dated answers get valid_until (clean_gaps.py,
     # term_dates.py), so a rebuild doesn't bring back what those scripts took out
     gaps = clean_gaps(gaps, {e["id"] for e in entries})

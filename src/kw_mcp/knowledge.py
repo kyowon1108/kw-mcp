@@ -53,7 +53,16 @@ SYNONYMS = {
     "딴과": "타학과 다른학과", "패스": "P/F", "입대": "입영 군입대 휴학", "기계": "자동발급기", "타대": "타대학 학점교류",
     "다른대학": "타대학 학점교류", "시뮬": "시뮬레이션 다전공 플래너 Daple",
     "다플": "Daple 다전공 플래너",
+    "교필": "교양필수", "전필": "전공필수", "전선": "전공선택", "교선": "교양선택", "졸논": "졸업논문",
+    "공인": "공학인증", "국근": "국가근로 근로장학", "교근": "교내근로 근로장학", "학포": "학점포기 취득학점포기",
+    "칼복": "전역 복학", "엇복": "복학", "막학기": "마지막 학기 졸업학기", "수강꾸러미": "장바구니 희망과목 수강신청",
+    "꾸러미": "장바구니 희망과목", "재이수": "재수강", "학석사": "학석사연계 석사연계 연계과목",
+    "컴정공": "컴퓨터정보공학부", "컴정": "컴퓨터정보공학부", "소웨": "소프트웨어학부",
+    "소융": "소프트웨어융합대학", "정융": "정보융합학부", "인융": "인공지능융합대학",
+    "전정": "전자정보공과대학", "생리공결": "생리",
 }
+# Keys that count only at the start of a word: inside one they are often something else (공인 in 전공인정).
+WORD_START = frozenset({"공인", "전선", "교선", "전정", "정융", "소융", "인융", "국근", "교근", "컴정"})
 EXPANSION_WEIGHT = 0.5  # words added from SYNONYMS count half as much as the student's own words
 _WEIGHTS = {"questions": 3.0, "category": 2.0, "answer": 1.0, "conditions": 0.5, "how_to": 0.5}
 # school_guide's relevance floor, on an answer's score (the share of the question's own words, idf-weighted, the
@@ -66,6 +75,10 @@ MATCH_FLOOR = 0.2
 MATCH_STRONG = 0.7
 KEY_WORD = 0.25
 _ENDINGS = set("야요임냐니여음함됨")  # a casual sentence ending on a word (언제야, 뭐임) is not what it asks about
+# What may follow a shorthand inside one word and still be the shorthand (드랍하려면, 국장받으려면, 복전은): a verb
+# ending or a particle. A noun after it (공인영어) is another word, so the word stays as it is.
+_TAIL = re.compile(r"(하|할|해|했|함|한|합|받|되|돼|됨|된|될|은|는|이|가|을|를|도|만|에|으|로|랑|과|와|좀|까|면|려|야|임|요|인|이랑)"
+                   r"[가-힣]*")
 
 
 def _norm(text: str) -> str:
@@ -83,10 +96,17 @@ def _grams(text: str) -> Counter:
     return out
 
 
+def _synonym_keys(query: str) -> list[str]:
+    """The SYNONYMS keys a query uses (a WORD_START key only where a word begins with it)."""
+    words = _norm(query).split()
+    squeezed = "".join(words)
+    return [k for k in SYNONYMS
+            if (any(w.startswith(k) for w in words) if k in WORD_START else k.replace(" ", "") in squeezed)]
+
+
 def _expand(query: str) -> str:
     """The synonyms' words for a query (not the query itself)."""
-    squeezed = _norm(query).replace(" ", "")
-    return " ".join(v for k, v in SYNONYMS.items() if k.replace(" ", "") in squeezed)
+    return " ".join(SYNONYMS[k] for k in _synonym_keys(query))
 
 
 def _read(name: str, snap: datasync.Active | None) -> Any:
@@ -144,38 +164,64 @@ def _with_meta(e: dict[str, Any]) -> dict[str, Any]:
             "report": REPORT_HINT}
 
 
+def _shorthand(word: str) -> str | None:
+    """The SYNONYMS key a word is, or starts with when the rest is only an ending or a particle (드랍하려면 ->
+    드랍), else None. The longest such key wins."""
+    if word in SYNONYMS:
+        return word
+    for key in sorted((k for k in _synonym_keys(word) if word.startswith(k) and len(word) > len(k)), key=len,
+                      reverse=True):
+        if _TAIL.fullmatch(word[len(key):]):
+            return key
+    return None
+
+
 def _word_share(query: str, entries: list[dict[str, Any]], postings: dict[str, list[tuple[int, float]]],
                 idf: dict[str, float]) -> tuple[Counter, set[int] | None]:
     """How much of the question each entry has, and which entries have all its key words.
 
     Each word of the question weighs the idf of its bigrams (a bigram no entry has counts as the rarest). An entry
-    gets a word's bigrams it contains, or the whole word when it has all of a synonym's bigrams (SYNONYMS: 국장
-    -> 국가장학금). Returns ({entry: share 0..1}, entries that have every key word, or None when no word is key)."""
+    gets a word's bigrams it contains; a synonym (SYNONYMS: 국장 -> 국가장학금) stands for the part of the word it
+    covers, for the entries that have all of one of its words' bigrams, so 장학 in 운해장학재단 does not stand for 운해.
+    A word that starts with a bigram no entry has, and no synonym covers, is a name the documents don't know
+    (운해장학재단): then no entry has every key word. Returns ({entry: share 0..1}, entries that have every key word,
+    or None when no word is key)."""
     unseen = math.log(1 + len(entries))
 
     def holders(gram: str) -> set[int]:
         return {i for i, _ in postings.get(gram, ())}
 
-    words = [(w, _grams(w[:-1] if len(w) >= 3 and w[-1] in _ENDINGS else w)) for w in _norm(query).split()]
-    weights = [sum(idf.get(g, unseen) * min(n, 2) for g, n in grams.items()) for _, grams in words]
+    def weigh(gram: str, n: int) -> float:
+        return idf.get(gram, unseen) * min(n, 2)
+
+    stems = [w[:-1] if len(w) >= 3 and w[-1] in _ENDINGS else w for w in _norm(query).split()]
+    words = [(w, _grams(w)) for w in stems]
+    weights = [sum(weigh(g, n) for g, n in grams.items()) for _, grams in words]
     whole = sum(weights) or 1.0
     share: Counter = Counter()
     keyed: set[int] | None = None
     for (word, grams), weight in zip(words, weights):
+        covered: dict[int, set[str]] = defaultdict(set)  # entry -> the word's bigrams a synonym covers for it
+        short = _shorthand(word)
+        for key in _synonym_keys(word):
+            # a shorthand with only an ending after it (드랍하려면) stands for the whole word
+            key_grams = set(grams) if key == short else set(_grams(key)) & set(grams)
+            for synonym in SYNONYMS[key].split():
+                if synonym_grams := _grams(synonym):
+                    for i in set.intersection(*(holders(g) for g in synonym_grams)):
+                        covered[i] |= key_grams
         got: Counter = Counter()
         for g, n in grams.items():
-            for i in holders(g):
-                got[i] += idf.get(g, unseen) * min(n, 2)
-        by_synonym: set[int] = set()
-        for synonym in _expand(word).split():
-            if synonym_grams := _grams(synonym):
-                by_synonym |= set.intersection(*(holders(g) for g in synonym_grams))
-        for i in by_synonym:
-            got[i] = weight
+            for i in holders(g) | {i for i, c in covered.items() if g in c}:
+                got[i] += weigh(g, n)
         for i, v in got.items():
             share[i] += v / whole
-        if grams and weight >= KEY_WORD * whole:
-            have = holders(max(grams, key=lambda g: idf.get(g, unseen))) | by_synonym
+        lead = word[:2] if len(word) >= 2 else ""
+        if lead and lead not in postings and not any(lead in c for c in covered.values()):
+            keyed = set()  # an unknown name: nothing is strong
+        elif grams and weight >= KEY_WORD * whole:
+            rarest = max(grams, key=lambda g: idf.get(g, unseen))
+            have = holders(rarest) | {i for i, c in covered.items() if rarest in c}
             keyed = have if keyed is None else keyed & have
     return share, keyed
 
@@ -228,6 +274,12 @@ def _department(name: str, kb: dict[str, Any] | None = None) -> dict[str, Any] |
     return hits[0] if len(hits) == 1 else None
 
 
+def department_name(name: str) -> str | None:
+    """The department or major the curricula know by this name (exact, or the one name that contains it)."""
+    d = _department(name)
+    return d["department"] if d else None
+
+
 GUIDE_NOTE = ("학교 규정·학사 안내 페이지·Daple에서 정리한 참고 안내입니다. 학번·학과에 따라 다를 수 있으니 "
               "중요한 결정 전에는 contact_office나 최신 공지로 확인하세요.")
 _GUIDE_FIELDS = ("id", "category", "answer", "conditions_exceptions", "how_to", "applies_to", "contact_office",
@@ -235,8 +287,10 @@ _GUIDE_FIELDS = ("id", "category", "answer", "conditions_exceptions", "how_to", 
 _SOURCE_FIELDS = ("title", "regulation", "article", "effective_date", "url")
 
 
-NO_MATCH_NOTE = "광운대 자료에서 이 질문에 맞는 안내를 찾지 못했어요. 공지는 school_notices로 찾아 보세요."
-WEAK_NOTE = "질문과 딱 맞는 안내가 아닐 수 있어요. 맞는지 먼저 확인하고, 맞지 않으면 쓰지 마세요."
+# No tool names here: the bridge returns these notes as they are, and its tools are named differently.
+NO_MATCH_NOTE = "광운대 자료에서 이 질문에 맞는 안내를 찾지 못했어요. 장학 모집·이번 학기 일정 같은 건 공지 검색으로 찾아 보세요."
+WEAK_NOTE = ("질문과 딱 맞는 안내가 아닐 수 있어요. 맞는지 먼저 확인하고, 맞지 않으면 쓰지 말고 공지 검색이나 "
+             "contact_office로 안내하세요.")
 STALE_PREFIX, PAST_DATE_PREFIX = "(지난 학기 기준) ", "(지난 일정 기준) "
 STALE_NOTE = "stale인 안내에 적힌 날짜는 이미 지났어요. 이번 학기 날짜는 공지로 확인하세요."
 GAPS_SHOWN = 5
@@ -355,6 +409,8 @@ def pick_notices(rows: list[dict[str, Any]], today: date, *, open_only: bool = F
     seen: set[str] = set()
     unique = []
     for r in rows:
+        if r.get("match") == "relaxed":  # a widened search's guess is not this answer's notice
+            continue
         key = str(r.get("post_id") or r.get("url") or r.get("title") or "")
         if key and key not in seen:
             seen.add(key)

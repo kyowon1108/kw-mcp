@@ -23,7 +23,8 @@ import httpx
 
 CONFIG_FILE = Path.home() / ".config" / "kw-campus" / "api-url"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-DEADLINE_S = 10.0  # whole request: httpx timeouts are per read, so a trickling server could stall the tools
+DEADLINE_S = 10.0
+SEARCH_HINTS = ("relaxed", "query_used", "note", "tried", "next", "year_hint")  # /api/notices fields kept for the model  # whole request: httpx timeouts are per read, so a trickling server could stall the tools
 
 
 class PublicUnavailable(Exception):
@@ -128,20 +129,37 @@ class PublicApi:
 
     async def notices(self, category: str | None = None, limit: int = 10, query: str | None = None,
                       since: str | None = None, pinned: bool = True,
-                      source: str | list[str] | None = None, open_only: bool = False) -> list[dict[str, Any]]:
+                      source: str | list[str] | None = None, open_only: bool = False,
+                      until: str | None = None, year: int | None = None) -> list[dict[str, Any]]:
         """source: only these boards, filtered by the server before the limit ("kw-notice" is the main
         board); a list sends the parameter once per board. open_only: only notices whose extracted
-        deadline is today or later (a server that predates it ignores it; callers check the rows too)."""
+        deadline is today or later. since/until (YYYY-MM-DD) and year: posted in that span. A server that
+        predates open_only, until or year ignores them; callers check the rows too. Exact matches only: the
+        server's relaxed search is for school_notices (search())."""
+        rows, _ = await self.search(category, limit, query, since, pinned, source, open_only, until, year)
+        return rows
+
+    async def search(self, category: str | None = None, limit: int = 10, query: str | None = None,
+                     since: str | None = None, pinned: bool = True, source: str | list[str] | None = None,
+                     open_only: bool = False, until: str | None = None, year: int | None = None,
+                     relax: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """(rows, hints). relax=True lets the server widen a query that finds nothing as typed (spacing,
+        synonyms, question words); such rows carry match "relaxed". hints: what the server says about the
+        search (relaxed, query_used, note, tried, next, year_hint), whichever it sent."""
         data = await self._get("/api/notices", {"category": category, "limit": limit, "q": query,
-                                                "since": since, "pinned": "true" if pinned else "false",
-                                                "source": source or None, "open_only": "true" if open_only else None})
-        return _rows(data, "notices")
+                                                "since": since, "until": until, "year": year,
+                                                "pinned": "true" if pinned else "false",
+                                                "source": source or None, "open_only": "true" if open_only else None,
+                                                "relax": "1" if relax and query else None})
+        hints = {k: data[k] for k in SEARCH_HINTS if k in data} if isinstance(data, dict) else {}
+        return _rows(data, "notices"), hints
 
     async def menu(self, day: str | None = None) -> dict[str, Any] | None:
         return await self._get("/api/menu", {"date": day})
 
-    async def calendar(self, start: str | None = None, end: str | None = None) -> list[dict[str, Any]]:
-        data = await self._get("/api/calendar", {"from": start, "to": end})
+    async def calendar(self, start: str | None = None, end: str | None = None,
+                       query: str | None = None) -> list[dict[str, Any]]:
+        data = await self._get("/api/calendar", {"from": start, "to": end, "q": query or None})
         return _rows(data, "events")
 
     async def aclose(self) -> None:

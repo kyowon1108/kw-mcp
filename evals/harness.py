@@ -30,6 +30,7 @@ from typing import Any
 
 from evals import llm
 from evals.fixture import FIXTURE, build_service
+from evals.routing import ALL_LISTING, count_rows
 
 ROOT = Path(__file__).resolve().parent.parent
 RULES_DIR = ROOT / "src" / "kw_mcp" / "rules"
@@ -82,23 +83,57 @@ def isolate() -> None:
 
 # --- public API and school sites -----------------------------------------------------------------
 
-def _eval_public_api(gap_s: float = PUBLIC_GAP_S, cap: int = PUBLIC_CAP) -> Any:
-    from kw_mcp.public_api import PublicApi, PublicUnavailable
+PUBLIC_MODES = ("live", "record", "replay")
+REPLAY_MISS = "평가 녹화에 없는 공개 API 요청입니다"
 
-    class EvalPublicApi(PublicApi):
-        """The live public API, asked once per distinct request in a run and at most every gap_s."""
+
+def _eval_public_api(gap_s: float = PUBLIC_GAP_S, cap: int = PUBLIC_CAP, mode: str = "live",
+                     recording: Path | None = None) -> Any:
+    """mode "live": the live API. "record": the live API, and every answer (or 400/unavailable error) is
+    written to `recording` as {request key: response}. "replay": answers only from `recording`, never
+    the network; a request not in it is PublicUnavailable(REPLAY_MISS), so public data stays frozen."""
+    from kw_mcp import public_api as pa
+
+    if mode not in PUBLIC_MODES:
+        raise ValueError(f"public mode is one of {PUBLIC_MODES}")
+    if mode != "live" and recording is None:
+        raise ValueError(f"public mode {mode} needs a recording file")
+    errors = {c.__name__: c for c in (pa.PublicUnavailable, pa.PublicRequestError, pa.UnknownCategory)}
+
+    class EvalPublicApi(pa.PublicApi):
+        """The public API, asked once per distinct request in a run and at most every gap_s."""
 
         def __init__(self) -> None:
-            super().__init__()
+            super().__init__("https://replay.invalid" if mode == "replay" else None)
+            self.mode, self.recording = mode, recording
             self.cache: dict[str, Any] = {}
+            self.recorded: dict[str, Any] = {}
+            if recording is not None and recording.exists() and mode != "live":
+                self.recorded = json.loads(recording.read_text(encoding="utf-8"))
             self.requests = 0
+            self.misses = 0
             self._locks: dict[str, asyncio.Lock] = {}
             self._pace = asyncio.Lock()
             self._next = 0.0
 
+        @staticmethod
+        def key(path: str, params: dict[str, Any]) -> str:
+            return json.dumps([path, {k: v for k, v in params.items() if v is not None}], sort_keys=True,
+                              ensure_ascii=False, default=str)
+
+        def _replay(self, key: str) -> Any:
+            if key not in self.recorded:
+                self.misses += 1
+                raise pa.PublicUnavailable(f"{REPLAY_MISS}: {key}")
+            entry = self.recorded[key]
+            if "raise" in entry:
+                raise errors.get(entry["raise"], pa.PublicUnavailable)(entry.get("message", ""))
+            return copy.deepcopy(entry["data"])
+
         async def _get(self, path: str, params: dict[str, Any]) -> Any:
-            key = json.dumps([path, {k: v for k, v in params.items() if v is not None}], sort_keys=True,
-                             ensure_ascii=False, default=str)
+            key = self.key(path, params)
+            if self.mode == "replay":
+                return self._replay(key)
             if key in self.cache:
                 return copy.deepcopy(self.cache[key])
             async with self._locks.setdefault(key, asyncio.Lock()):
@@ -106,15 +141,31 @@ def _eval_public_api(gap_s: float = PUBLIC_GAP_S, cap: int = PUBLIC_CAP) -> Any:
                     return copy.deepcopy(self.cache[key])
                 async with self._pace:
                     if self.requests >= cap:
-                        raise PublicUnavailable("평가 실행의 공개 API 요청 상한에 도달했습니다.")
+                        raise pa.PublicUnavailable("평가 실행의 공개 API 요청 상한에 도달했습니다.")
                     wait = self._next - time.monotonic()
                     if wait > 0:
                         await asyncio.sleep(wait)
                     self._next = time.monotonic() + gap_s
                     self.requests += 1
-                data = await super()._get(path, params)
+                try:
+                    data = await super()._get(path, params)
+                except (pa.PublicUnavailable, pa.PublicRequestError) as e:
+                    if self.mode == "record":
+                        self.recorded[key] = {"raise": e.__class__.__name__, "message": str(e)}
+                        self.save()
+                    raise
                 self.cache[key] = data
+                if self.mode == "record":
+                    self.recorded[key] = {"data": data}
+                    self.save()
                 return copy.deepcopy(data)
+
+        def save(self) -> None:
+            if self.mode == "record" and self.recording is not None:
+                self.recording.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.recording.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.recorded, ensure_ascii=False, indent=0, sort_keys=True), encoding="utf-8")
+                tmp.replace(self.recording)
 
     return EvalPublicApi()
 
@@ -353,9 +404,11 @@ class Toolset:
 
 
 async def build_toolset(state_dir: Path | None = None, fixture: Path = FIXTURE, live: bool = True,
-                        provisional: tuple[str, ...] = PROVISIONAL) -> Toolset:
+                        provisional: tuple[str, ...] = PROVISIONAL, public_mode: str = "live",
+                        public_file: Path | None = None) -> Toolset:
     """live=False keeps the public API unconfigured and gives read_school_notice no gate budget (tests).
-    provisional: which unregistered pieces to offer as tools (see provisional_tools)."""
+    provisional: which unregistered pieces to offer as tools (see provisional_tools).
+    public_mode/public_file: "record" or "replay" the public API to/from a file (_eval_public_api)."""
     isolate()
     from kw_mcp import notices
     from kw_mcp import server as srv
@@ -363,7 +416,7 @@ async def build_toolset(state_dir: Path | None = None, fixture: Path = FIXTURE, 
 
     service, _ = build_service(fixture)
     srv.set_service(service)
-    public = _eval_public_api() if live else PublicApi("")
+    public = _eval_public_api(mode=public_mode, recording=public_file) if live else PublicApi("")
     srv.set_public(public)
     gate = SiteGate(state_dir / "site_fetches.json" if state_dir else None, cap=SITE_CAP if live else 0)
     notices.PACER = gate  # read_notice uses notices.PACER when the server passes no gate
@@ -376,7 +429,7 @@ async def build_toolset(state_dir: Path | None = None, fixture: Path = FIXTURE, 
     meta = {"server_tools": [t.name for t in listed], "provisional_tools": {e.name: e.source for e in extras},
             "instructions_sha": hashlib.sha256(srv.INSTRUCTIONS.encode()).hexdigest()[:16],
             "fixture_sha": hashlib.sha256(fixture.read_bytes()).hexdigest()[:16],
-            "public_api_configured": public.configured}
+            "public_api_configured": public.configured, "public_mode": public_mode if live else "off"}
     return Toolset(srv, definitions, {e.name: e for e in extras}, service, public, gate, meta)
 
 
@@ -435,7 +488,8 @@ async def answer(api: Any, tools: Toolset, question: str, *, case_id: str = "", 
             trace.append({"role": "tool_result", "name": u.name, "is_error": r.is_error,
                           "content": r.text() + (f"\n[이미지 {images}장]" if images else "")})
             calls.append({"name": u.name, "input": u.input, "is_error": r.is_error, "chars": len(r.text()),
-                          "images": images, "seconds": r.seconds, "site_cap_hit": r.site_cap_hit})
+                          "images": images, "seconds": r.seconds, "site_cap_hit": r.site_cap_hit, "turn": turn,
+                          **({"rows": 0 if r.is_error else count_rows(r.text())} if u.name in ALL_LISTING else {})})
             content.append({"type": "tool_result", "tool_use_id": u.id, "content": r.blocks,
                             **({"is_error": True} if r.is_error else {})})
         messages.append({"role": "user", "content": content})

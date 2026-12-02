@@ -136,11 +136,22 @@ DEPARTMENT_OF_HOST = {
 PAGE_HOSTS = frozenset({WWW, *DEPARTMENT_OF_HOST})
 ASSET_HOSTS = PAGE_HOSTS | {WIX_FILES}
 # Hosts whose robots.txt asks for more than the rest. job.kw.ac.kr (경력개발팀, robots.txt checked
-# 2026-11-07): Crawl-delay 10, Disallow /recommend/ and /job/. Its pages are read only from the notice
-# board; files and images the page links to may be on other paths of the host, but not the disallowed ones.
+# 2026-11-06): Crawl-delay 10 and six Disallow prefixes (the same as kwcampus.politeness.ROBOTS). Its pages
+# are read only from the notice board; files and images the page links to may be on other paths of the host,
+# but not the disallowed ones.
 HOST_INTERVAL_S = {"job.kw.ac.kr": 10.0}
 HOST_PAGE_PATHS = {"job.kw.ac.kr": ("/community/notice.php",)}
-HOST_DISALLOWED = {"job.kw.ac.kr": ("/recommend/", "/job/")}
+HOST_DISALLOWED = {"job.kw.ac.kr": ("/recommend/", "/mobile/recommend/", "/internship/", "/job/",
+                                    "/give/story.php", "/notice/news.php")}
+# Other names of a site we read (the same server and board), so the link a student pastes works too: read from
+# the site's own https name. dongmoon.kw.ac.kr is the 총동문회 gnuboard over http only; ce/cs/ic/cni are names of
+# the 인공지능융합대학 server; kw.ac.kr is the main site without www. kwcampus.bridge.notice_reader has the same.
+HOST_ALIASES = {"dongmoon.kw.ac.kr": "www.kwuaa.com", "kwuaa.com": "www.kwuaa.com",
+                **{f"{name}.kw.ac.kr": AICON for name in ("ce", "cs", "ic", "cni")},
+                "kw.ac.kr": WWW}
+# School sites that are searchable or cited but never read here: the link is the answer.
+LINK_ONLY = {"rule.kw.ac.kr": "학칙·규정", "www.kwu-studentcouncil.co.kr": "총학생회",
+             "kwu-studentcouncil.co.kr": "총학생회", "internship.kw.ac.kr": "현장실습"}
 
 _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
                    "source", "track", "wbr"})
@@ -243,8 +254,10 @@ class Answer:
 # --- addresses ---------------------------------------------------------------------------------
 
 def _off_list(host: str) -> NoticeError:
+    if host in LINK_ONLY:  # "(host)" last: kwcampus.bridge.notice_reader reads the host and the code from it
+        return NoticeError(f"{LINK_ONLY[host]} 글은 읽지 않는 사이트예요. 링크를 그대로 알려 주세요({host}).")
     return NoticeError(f"광운대 공지 사이트(www.kw.ac.kr, 학과·단과대 게시판, 건축학과·미디어커뮤니케이션학부·총동문회 사이트) 주소만 "
-                       f"읽습니다({host or '주소 없음'}). school_notices·my_notices 결과의 url을 주세요.")
+                       f"읽습니다({host or '주소 없음'}). 공지 검색 결과의 url을 주세요.")
 
 
 def check_url(url: str, *, asset: bool = False) -> str:
@@ -261,6 +274,7 @@ def check_url(url: str, *, asset: bool = False) -> str:
     except ValueError:
         raise NoticeError("주소 형식이 잘못됐습니다.") from None
     host = (parts.hostname or "").lower().rstrip(".")
+    host = HOST_ALIASES.get(host, host)
     if (parts.scheme.lower() not in ("http", "https") or parts.username is not None or parts.password is not None
             or port not in (None, 80, 443) or host not in (ASSET_HOSTS if asset else PAGE_HOSTS)):
         raise _off_list(host)
@@ -304,6 +318,9 @@ def url_for_post_id(post_id: str) -> str:
     if (m := re.fullmatch(r"([a-z]+)-(\d{1,12})", pid)) and m.group(1) in GNU_BOARDS:
         _, host, table = GNU_BOARDS[m.group(1)]
         return f"https://{host}/bbs/board.php?bo_table={table}&wr_id={m.group(2)}"
+    if re.fullmatch(r"(council|internship)-[\w-]{1,40}", pid):
+        name = "총학생회" if pid.startswith("council") else "현장실습"
+        raise NoticeError(f"{name} 글은 읽지 않는 사이트예요. 검색 결과의 링크를 그대로 알려 주세요({pid[:40]}).")
     if (m := re.fullmatch(r"dept-([a-z]+)-[0-9a-f]{24}", pid)) and m.group(1) in WIX_SITES:
         raise NoticeError("이 글은 post_id로 주소를 알 수 없습니다. 공지 결과의 url을 주세요.")
     raise NoticeError(f"알 수 없는 post_id입니다({pid[:40]}). 공지 결과의 url을 주세요.")

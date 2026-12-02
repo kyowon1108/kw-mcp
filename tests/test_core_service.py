@@ -686,3 +686,99 @@ async def test_my_notices_days_go_up_to_180():
     assert (await combined.my_notices(svc, recording_api(sent), days=150))["days"] == 150
     assert {u.params.get("since") for u in sent} == {"2026-06-08"}
     assert (await combined.my_notices(svc, recording_api([]), days=999))["days"] == 180
+
+
+# -- school_notices dates, departments without a board, day words (P1 parity with the connector) -------------------
+
+async def test_school_notices_passes_dates_and_keeps_only_that_span():
+    sent: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url)
+        return httpx.Response(200, json={"notices": [  # a server that predates until/year sends everything
+            {"title": "운해장학재단 장학생 선발 안내", "posted_date": "2025-03-10", "archived": True},
+            {"title": "운해장학재단 장학생 선발 안내", "posted_date": "2026-03-09"},
+            {"title": "날짜 없는 글"}]})
+
+    server.set_public(public_api(handler))
+    try:
+        out = await server.school_notices(query="운해", year=2025)
+        assert [n["posted_date"] for n in out["notices"]] == ["2025-03-10"]
+        params = sent[-1].params
+        assert (params["year"], params["since"], params["until"], params["q"]) == ("2025", "2025-01-01",
+                                                                                  "2025-12-31", "운해")
+        await server.school_notices(category="장학", since="2026-03-01", open_only=True)
+        params = sent[-1].params
+        assert params["since"] == "2026-03-01" and params["open_only"] == "true" and "until" not in params
+        with pytest.raises(ToolError, match="YYYY-MM-DD"):
+            await server.school_notices(since="3월 1일")
+        with pytest.raises(ToolError, match="네 자리"):
+            await server.school_notices(year=25)
+    finally:
+        server.set_public(None)
+
+
+async def test_a_department_without_a_board_is_not_collected_not_unknown():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "unknown_category", "valid": ["학사", "학과"]})
+
+    server.set_public(public_api(handler))
+    try:
+        out = await server.school_notices(category="수학과")
+        assert out["notices"] == [] and out["collected"] is False and out["department"] == "수학과"
+        assert "모으지 않아요" in out["note"]
+        with pytest.raises(ToolError, match="없는 공지 분류"):
+            await server.school_notices(category="없는분류")
+    finally:
+        server.set_public(None)
+
+
+async def test_menu_and_calendar_take_day_words_and_a_query(monkeypatch):
+    sent: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url)
+        if request.url.path.endswith("/api/calendar"):
+            return httpx.Response(200, json={"events": [{"title": "2027학년도 1학기 수강신청"},
+                                                        {"title": "기말고사"}]})
+        return httpx.Response(200, json={"meals": []})
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 3, 9, 0, tzinfo=KST)  # a Thursday
+
+    monkeypatch.setattr(server, "datetime", Fixed)
+    server.set_public(public_api(handler))
+    try:
+        for word, day in (("오늘", "2026-12-03"), ("내일", "2026-12-04"), ("월", "2026-12-07"),
+                          ("목요일", "2026-12-03"), ("2026-12-10", "2026-12-10")):
+            await server.cafeteria_menu(word)
+            assert sent[-1].params["date"] == day, word
+        out = await server.academic_calendar(query="수강신청")
+        assert sent[-1].params["q"] == "수강신청" and [e["title"] for e in out["events"]] == ["2027학년도 1학기 수강신청"]
+    finally:
+        server.set_public(None)
+
+
+async def test_school_notices_asks_for_relaxed_search_and_passes_its_hints():
+    sent: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url)
+        return httpx.Response(200, json={
+            "notices": [{"title": "수강포기 신청 안내", "posted_date": "2026-10-01", "match": "relaxed"}],
+            "relaxed": True, "query_used": ["수강포기"], "next": "학사일정은 academic_calendar", "max_limit": 50})
+
+    server.set_public(public_api(handler))
+    try:
+        out = await server.school_notices(query="드랍 언제까지")
+        assert sent[-1].params["relax"] == "1"
+        assert out["relaxed"] is True and out["query_used"] == ["수강포기"] and out["next"].startswith("학사일정")
+        assert out["notices"][0]["match"] == "relaxed" and "max_limit" not in out
+        await server.school_notices(category="장학")
+        assert "relax" not in sent[-1].params  # nothing to widen without a query
+        await public_api(handler).notices(query="휴학")  # other callers (school_guide, my_notices): exact only
+        assert "relax" not in sent[-1].params
+    finally:
+        server.set_public(None)

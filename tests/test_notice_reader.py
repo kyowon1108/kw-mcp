@@ -141,7 +141,7 @@ def test_urls_are_normalized_to_https_without_fragment():
 @pytest.mark.parametrize("url", [
     "https://www.example.com/notice", "https://kw.ac.kr.evil.example/x", "https://share.kw.ac.kr/notice/news.php",
     "https://klas.kw.ac.kr/", "https://user:pw@www.kw.ac.kr/", "https://www.kw.ac.kr:8443/", "ftp://www.kw.ac.kr/",
-    "file:///etc/passwd", "https://static.wixstatic.com/media/a.jpg", "https://ce.kw.ac.kr/department_office/lecture.php",
+    "file:///etc/passwd", "https://static.wixstatic.com/media/a.jpg", "https://ce.kw.ac.kr.evil.example/x",
 ])
 def test_other_hosts_are_refused(url):
     with pytest.raises(notices.NoticeError, match="광운대 공지 사이트"):
@@ -531,5 +531,10 @@ async def test_read_school_notice_tool_refuses_other_sites():
 
 def test_instructions_send_school_questions_here_before_web_search():
     line = next(x for x in server.INSTRUCTIONS.splitlines() if "read_school_notice" in x)
-    assert "school_notices" in line and "학칙" in line and "장학" in line
+    assert "school_notices" in line and "장학" in line
+    # rule links are cite-only: the read instruction says not to read them, and where scholarship questions go is
+    # split (rules -> school_guide, this term's dates and foundations -> school_notices)
+    block = server.INSTRUCTIONS[server.INSTRUCTIONS.index(line):]
+    assert "rule.kw.ac.kr" in block.split("\n- ")[0] and "읽지 말고" in block.split("\n- ")[0]
+    assert "장학(규정·자격)" in server.INSTRUCTIONS and "외부 장학재단" in line
     assert "웹 검색" in server.INSTRUCTIONS

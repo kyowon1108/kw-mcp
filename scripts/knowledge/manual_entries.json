@@ -1,0 +1,52 @@
+{
+ "note": "Entries written by hand, not by build_faq.py. build_faq.py --assemble adds them (an entry with the same id is replaced), and manual_entries.py merges them into the shipped faq.json. Only what the listed sources say; anything else is phrased as 공지로 확인.",
+ "entries": [
+  {
+   "id": "scholar-foundation-notices",
+   "category": "장학",
+   "questions": [
+    "운해장학재단 장학금 언제 신청해?",
+    "운해 장학 작년엔 언제였지",
+    "장학재단 장학생 모집 언제 해?",
+    "외부 재단 장학금 올해도 해?",
+    "재단 장학생 선발 어디서 봐?"
+   ],
+   "answer": "운해장학재단 같은 외부 재단 장학금은 재단이 모집할 때마다 학교가 알려요. 대학 홈페이지 공지사항>등록/장학에 올라오고, 재단이 학과를 정해 추천을 맡기면 단과대학이나 학과에서 따로 알리기도 해요. 재단별 대상·금액·신청 시기는 이 자료에 없으니 올해 모집 안내에서 확인하세요. 작년 날짜는 올해와 다를 수 있어요.",
+   "conditions_exceptions": [
+    "재단마다 대상 학과·학년·성적 기준과 신청 창구(학생복지팀, 단과대학 교학팀, 학과 사무실, 재단 홈페이지)가 달라요.",
+    "재단이 학과·인원·자격을 정해 추천을 맡기면 단과대학장의 추천을 거쳐 정해요.",
+    "교외장학 안내표는 2024~2025학년도 기준이라 시행 여부와 시기가 바뀔 수 있어요."
+   ],
+   "how_to": "대학 홈페이지 공지사항>등록/장학에서 재단 이름으로 찾아 보세요. 없으면 '장학재단'이나 '장학생'으로 찾아 보세요.",
+   "contact_office": {
+    "name": "학생처 학생복지팀",
+    "phone": "02-940-5032~3"
+   },
+   "sources": [
+    {
+     "title": "교외장학금",
+     "url": "https://www.kw.ac.kr/ko/life/scholarship02.jsp",
+     "regulation": null,
+     "article": "교외장학금 표 하단 안내",
+     "effective_date": null,
+     "checked_at": "2026-11-07",
+     "source_id": "web-scholar02",
+     "quote": "공지사항> 등록/장학"
+    },
+    {
+     "title": "4-6-4 장학 규정",
+     "url": "https://rule.kw.ac.kr/lmxsrv/law/lawFullContent.do?SEQ=114&SEQ_HISTORY=666",
+     "regulation": "장학 규정",
+     "article": "제16조",
+     "effective_date": "2026-08-12",
+     "checked_at": "2026-11-07",
+     "source_id": "reg-114"
+    }
+   ],
+   "applies_to": "외부 재단 장학금에 지원하려는 재학생",
+   "confidence": "medium",
+   "disagreement": null,
+   "last_verified": "2026-12-03"
+  }
+ ]
+}

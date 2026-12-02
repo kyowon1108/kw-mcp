@@ -1,6 +1,6 @@
 [project]
 name = "kw-mcp"
-version = "1.2.4"
+version = "1.2.5"
 description = "Read-only MCP server for Kwangwoon University KLAS"
 readme = "README.md"
 authors = [

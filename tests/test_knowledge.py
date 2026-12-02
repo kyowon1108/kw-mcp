@@ -278,7 +278,7 @@ def test_guide_limits_and_unknown_category():
 def test_guide_without_a_match_lists_categories():
     out = knowledge.guide("   ")
     assert out["answers"] == [] and set(out["categories"]) == CATEGORIES
-    assert "school_notices" in out["note"]
+    assert "공지 검색" in out["note"] and "school_notices" not in out["note"]  # the bridge names its tools differently
 
 
 def test_round5_curricula_cover_the_robot_and_global_korea_majors():
@@ -529,6 +529,7 @@ def test_build_faq_takes_its_dates_from_the_run(tmp_path, monkeypatch):
         monkeypatch.setattr(bf, "entry_files", lambda prefix: [part] if prefix == "enroll" else [])
         monkeypatch.setattr(bf, "_source_meta", lambda: {"web-x": {"title": "t", "url": "https://www.kw.ac.kr/x"}})
         monkeypatch.setattr(bf, "OUT", tmp_path)
+        monkeypatch.setattr(bf, "merge_manual", lambda entries: entries)
         built = bf.assemble()
         [e] = built["entries"]
         assert e["last_verified"] == e["sources"][0]["checked_at"] == "2027-03-02"
@@ -604,3 +605,84 @@ def test_build_faq_assemble_needs_the_run_date(tmp_path, monkeypatch, capsys):
     finally:
         monkeypatch.delenv("KB_RUN_DATE", raising=False)
         importlib.reload(bf)
+
+
+# --- hand-written entries (scripts/knowledge/manual_entries.json) ------------------------------------------------
+
+def test_manual_entries_are_shipped_and_survive_a_rebuild(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts" / "knowledge"))
+    import manual_entries
+
+    manual = manual_entries.load()
+    assert manual
+    shipped = knowledge.load()["by_id"]
+    for m in manual:
+        assert shipped[m["id"]] == m  # merged into faq.json as written
+    # assemble's merge: a generated entry with the same id is replaced, a new one goes after its category
+    generated = [{"id": "scholar-a", "category": "장학"}, {"id": "dorm-a", "category": "기숙사"}]
+    merged = manual_entries.merge(generated, [{"id": "scholar-b", "category": "장학"},
+                                              {"id": "dorm-a", "category": "기숙사", "new": True}])
+    assert [e["id"] for e in merged] == ["scholar-a", "scholar-b", "dorm-a"] and merged[2]["new"]
+
+
+# --- strong matches: an unknown name vetoes, a synonym stands only for the part of a word it covers ---------------
+
+@pytest.mark.parametrize("question", ["관정이종환 장학 신청", "보림선원 장학금 언제", "관정장학재단 조건"])
+def test_a_name_the_documents_do_not_know_is_never_strong(question):
+    out = knowledge.guide(question)
+    assert out["answers"] == [] or out["match"] == "weak", [(a["id"], a["score"]) for a in out["answers"]]
+
+
+def test_a_synonym_inside_a_longer_word_does_not_stand_for_the_whole_word():
+    # 장학 -> 장학금 used to give every 장학금 entry the whole of "운해장학재단" (score 1.0, strong; 운해 now has an
+    # entry, so an unknown name stands in for it here)
+    entries, postings, idf = knowledge._index(knowledge.datasync.snapshot())
+    share, keyed = knowledge._word_share("해동장학재단", entries, postings, idf)
+    haedong = next(i for i, e in enumerate(entries) if e["id"] == "scholar-haedong")
+    assert share[haedong] == max(share.values())
+    vetoed, keyed = knowledge._word_share("보림장학재단", entries, postings, idf)
+    assert keyed == set() and vetoed[haedong] < knowledge.MATCH_STRONG
+
+
+@pytest.mark.parametrize(("question", "top"), [
+    ("운해장학재단", "scholar-foundation-notices"), ("운해 장학 작년엔 언제였지", "scholar-foundation-notices"),
+    ("생리공결 되나", "class-absence-not-recognized"),
+])
+def test_named_foundations_point_to_notices(question, top):
+    out = knowledge.guide(question)
+    assert out["answers"][0]["id"] == top and out["match"] == "strong"
+
+
+@pytest.mark.parametrize(("question", "top"), [
+    ("교필 몇 학점", ("grad-liberal-arts-before-2024", "grad-liberal-arts-2025-2026")),
+    ("국근 신청", ("scholar-work-study",)), ("수강꾸러미 언제", ("enroll-wishlist",)),
+    ("재이수 하면 성적", ("grade-retake-grade-cap", "grade-retake-original-record")),
+    ("엇복학 가능?", ("status-return-after-military", "status-return-apply")),
+    ("학포 하면 성적표에 남아?", ("grade-withdrawal-restrictions", "grade-credit-withdrawal")),
+])
+def test_everytime_shorthand_finds_its_entry(question, top):
+    assert knowledge.guide(question)["answers"][0]["id"] in top
+
+
+def test_word_start_keys_do_not_fire_inside_a_word():
+    assert "공학인증" not in knowledge._expand("타과 전공인정 과목")
+    assert "공학인증" in knowledge._expand("공인 졸업요건")
+    assert knowledge.department_name("수학과") == "수학과" and knowledge.department_name("없는학과") is None
+
+
+@pytest.mark.parametrize(("question", "top"), [
+    ("드랍하려면", "grade-course-drop"), ("국장받으려면 성적", None), ("결석 많은데 드랍할까", "grade-course-drop"),
+])
+def test_a_shorthand_with_an_ending_is_still_the_shorthand(question, top):
+    out = knowledge.guide(question)
+    assert out["answers"], question
+    if top:
+        assert out["answers"][0]["id"] == top
+    if question != "결석 많은데 드랍할까":
+        assert out["match"] == "strong"
+    assert knowledge._shorthand("드랍하려면") == "드랍" and knowledge._shorthand("공인영어") is None
+
+
+@pytest.mark.parametrize("question", ["수학과 공지 뭐 올라왔어", "과 공지 올라오면 알림 오게 할수있어?"])
+def test_generic_notice_questions_do_not_go_to_the_foundation_entry(question):
+    assert all(a["id"] != "scholar-foundation-notices" for a in knowledge.guide(question)["answers"][:1])
